@@ -301,6 +301,10 @@ no build activity (blocked by a failed dep, or already valid) are attributed in
 a post-batch step that records only what it can ground in the store: `Built`
 (outputs valid) or a `DepFailed` naming a _verified still-failing_ culprit —
 never a bare failure inferred from nix's ambiguous exit code.
+The same step re-checks every drv recorded `Failed` at its stop, because Lix
+2.96 surfaces a remote build as a single `actBuild` that stops before
+`build-remote` copies the outputs back. A drv whose outputs are valid once the
+batch ends gets a `Built` row (`landed_after_stop`).
 
 **Forward-propagating failures, and self-healing them.** Recording a
 dependency's failure is only half the recovery. The changed-set _target_ a
