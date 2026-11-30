@@ -443,6 +443,22 @@ fn build_outcomes(drvs: &[&str]) -> Result<HashMap<String, bool>> {
         .collect())
 }
 
+/// Which drvs in `failed` (each with its own outputs) have every output valid
+/// now, so their stop-time failure was a success whose outputs arrived after
+/// the stop event. Lix (2.96) reports a remote build as a single `actBuild`
+/// that stops before `build-remote` copies the outputs back, unlike the two
+/// activities [`BuildActivities`] waits out on Nix.
+fn landed_after_stop(failed: &HashMap<String, Vec<String>>) -> Result<HashSet<String>> {
+    let all: Vec<String> = failed.values().flatten().cloned().collect();
+    let invalid = invalid_paths(&all)?;
+
+    Ok(failed
+        .iter()
+        .filter(|(_, outs)| !outs.is_empty() && outs.iter().all(|o| !invalid.contains(o)))
+        .map(|(drv, _)| drv.clone())
+        .collect())
+}
+
 /// For each target with a `DepFailed`-only history, whether its recorded block is
 /// now **stale** — its culprit dependency has built or been substituted since,
 /// so the target is re-attempted (DESIGN.md §5). Two signals, both **offline**
@@ -1088,6 +1104,8 @@ fn build_targets_at(db: &std::path::Path, targets: &[Target], policy: BuildPolic
         // Every drv that failed in this batch, target or dependency — the only
         // culprits the post-batch sweep may name under `--retry`.
         let mut failed_now: HashSet<String> = HashSet::new();
+        // Their outputs, for the re-check after the batch.
+        let mut failed_outputs: HashMap<String, Vec<String>> = HashMap::new();
         batch_build(&drvs, |drv| {
             let built = drv_built(drv)?;
             if requested.contains(drv) {
@@ -1105,11 +1123,12 @@ fn build_targets_at(db: &std::path::Path, targets: &[Target], policy: BuildPolic
                 store.add_observation(&Observation {
                     drv_path: drv.to_string(),
                     outcome,
-                    blocker,
+                    blocker: blocker.clone(),
                 })?;
                 recorded.insert(drv.to_string(), outcome);
                 if !built {
                     failed_now.insert(drv.to_string());
+                    failed_outputs.insert(drv.to_string(), blocker);
                 }
             } else if built {
                 // A transitive dependency that built. Nix's store validity
@@ -1131,15 +1150,28 @@ fn build_targets_at(db: &std::path::Path, targets: &[Target], policy: BuildPolic
                 // re-pull it (pass 1b) — and so ^C keeps it. Its own outputs
                 // are recorded as the `blocker` too, so a dependency that later
                 // builds out of band self-heals (`verify_failing`; DESIGN §5).
+                let outputs = cache::drv_outputs(drv).unwrap_or_default();
                 store.add_observation(&Observation {
                     drv_path: drv.to_string(),
                     outcome: Outcome::Failed,
-                    blocker: cache::drv_outputs(drv).unwrap_or_default(),
+                    blocker: outputs.clone(),
                 })?;
                 failed_now.insert(drv.to_string());
+                failed_outputs.insert(drv.to_string(), outputs);
             }
             Ok(())
         })?;
+
+        // Record a failure whose outputs are valid now as built, so this run
+        // reports it and nothing below treats it as a culprit.
+        for drv in landed_after_stop(&failed_outputs)? {
+            store.add_observation(&Observation {
+                drv_path: drv.clone(),
+                outcome: Outcome::Built,
+                blocker: Vec::new(),
+            })?;
+            failed_now.remove(&drv);
+        }
 
         // Post-batch attribution of requested targets that got *no* build
         // activity (blocked by a failed dependency, or already valid). Only two
@@ -1748,6 +1780,40 @@ mod tests {
             record_outputs.is_empty(),
             "already-recorded failures aren't re-recorded"
         );
+    }
+
+    /// Only a failed drv whose outputs are all valid counts as landed.
+    #[test]
+    #[ignore = "queries the real store via nix-store; needs nix"]
+    fn stop_time_failure_with_outputs_landed_since_counts_as_built() {
+        let valid = String::from_utf8(
+            Command::new(crate::NIX_STORE)
+                .args(["--add", "/etc/hostname"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let invalid = "/nix/store/00000000000000000000000000000000-npb-landed-absent".to_string();
+
+        let failed: HashMap<String, Vec<String>> = [
+            // Outputs arrived after the stop event -> built.
+            ("/landed.drv".to_string(), vec![valid.clone()]),
+            // Outputs still missing -> a real failure.
+            ("/missing.drv".to_string(), vec![invalid.clone()]),
+            // Only some outputs valid -> still a failure.
+            ("/partial.drv".to_string(), vec![valid.clone(), invalid]),
+            // No known outputs -> nothing to re-check, still a failure.
+            ("/unknown.drv".to_string(), vec![]),
+        ]
+        .into_iter()
+        .collect();
+
+        let landed = landed_after_stop(&failed).unwrap();
+
+        assert_eq!(landed, HashSet::from(["/landed.drv".to_string()]));
     }
 
     /// The self-healing path (DESIGN.md §5): a dependent recorded `DepFailed`,
