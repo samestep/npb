@@ -197,7 +197,7 @@ npb --head origin/staging
 
 ### `--pr`
 
-To set `--base` and `--head` from the current state of an open pull request:
+To set `--base`'s default and `--head` from the current state of an open pull request:
 
 ```sh
 npb --pr 543008

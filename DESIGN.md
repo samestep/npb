@@ -1021,7 +1021,7 @@ shards per system) binds first either way.
 **Choosing `base` and `head`.** Every input mode resolves to one shape: a
 _base-branch tip_ and a _head_ to review against it (`resolve_local`/`resolve_pr`
 in `src/main.rs`), onto which a single merge rule (`apply_merge`) then applies.
-The pair comes from one of three modes:
+The pair comes from the working tree, explicit revisions, or a pull request:
 
 - _Default_ — no arguments: base-branch tip = `master`, head = `HEAD`. When the
   working tree has uncommitted edits to tracked files, `head` becomes the working
@@ -1053,6 +1053,19 @@ The pair comes from one of three modes:
   _actually_ moved (new tree) re-evaluates, which is exactly right. An
   unreachable upstream is fatal (npb won't review a stale snapshot), so `--pr`
   needs the network where every other path is offline.
+- _PR on an explicit base_ — `npb --base B --pr N` pins the user-selected
+  revision `B` and derives the PR's fork point from the test-merge parents
+  (`F = merge-base(merge^1, merge^2)`). It fetches the PR head ref as well and
+  checks it against the test merge's second parent. A missing merge ref or
+  mismatched head stops the review. With PR head `H`, a text-only PR uses
+  `--base B --head B --patch F...H`. It uses the same compare download,
+  patch-tree cache, and patch application as an explicit `--patch` review.
+  A binary PR applies a local binary-capable diff from `F` to `H` to the same
+  anchor. This carries the PR's net changes even when `B` predates `F`, as
+  when testing a staging PR on a revision with more binary substitutes. The
+  patch must apply cleanly to `B`. If `B` contains a later revert of the PR,
+  applying the patch can reintroduce the PR's changes. This form is
+  incompatible with `--no-merge`.
 
 **The merge rule (`apply_merge`), and `--no-merge`.** Given the `(base-branch
 tip, head)` pair, npb reports one of two deltas:
@@ -1362,8 +1375,14 @@ _head_'s tree is recovered on another machine:
   we never depend on an ephemeral sha. `--patch` takes one of two diff sources
   (disambiguated by Nix path syntax — a `/` means a path, else a compare
   expression):
-  - **`--pr`** → `--head <fork> --patch <fork>...<head>`, a GitHub compare
-    expression npb downloads (via its own `ureq`, no `curl`) as
+  - **`--pr` with an explicit base** → `--base <B> --head <B> --patch <fork>...<head>`
+    for text, or `--patch /dev/stdin` with the embedded fork-to-head diff for
+    binary changes. The live review and the reproduction use the same pinned
+    patch and anchor. Both use the same heading label as an explicit
+    `--patch` review. A warm replay can reuse the patch-tree cache populated by
+    the review.
+  - **`--pr` without a base override** → `--head <fork> --patch <fork>...<head>`,
+    a GitHub compare expression npb downloads (via its own `ureq`, no `curl`) as
     `compare/<fork>...<head>.diff` and applies onto the fork. `fork` is the PR's
     merge-base, a durable base-branch commit. This is **force-push proof**, which
     matters because nixpkgs PRs rebase constantly: GitHub retains a PR's commits
@@ -1415,9 +1434,10 @@ _head_'s tree is recovered on another machine:
 
 When a patch or working-tree snapshot has the same tree as its committed
 anchor, the report pins the anchor with `--head <sha>`. If a PR's tip has the
-same tree as its fork point, the report pins the fork point, which is reachable
-from the pinned base. Older reproduction commands containing a blank patch or
-a compare of a local commit with itself also apply an empty diff.
+same tree as its fork point, an ordinary PR report pins the fork point, which
+is reachable from the pinned base. A report with an explicit base pins the
+selected base as its head. Older reproduction commands containing a blank
+patch or a compare of a local commit with itself also apply an empty diff.
 
 **The compare download is cached, so a warm re-run is offline.** The scenario
 that matters: person A posts a `--pr` report; person B pastes its repro command
