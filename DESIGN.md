@@ -1114,13 +1114,10 @@ tip, head)` pair, npb reports one of two deltas:
   > (§8, unchanged), and the fidelity it gives up is exactly the stale-git quirks
   > (nixpkgs#21303) we would rather shed than faithfully reproduce.
 
-  When the resolved `base` and `head` land on the **same tree** — a bare `npb`
-  on a clean checkout, an unmoved `--pr`, a `--base`/`--head` typo — there is
-  nothing to review: the eval is tree-keyed, so the diff is empty and the whole
-  build/report is a no-op reached only after a minute of cold eval. npb bails
-  with an error before evaluating rather than warm one base eval as a silent
-  side effect; equal trees is a mistake far more often than a deliberate
-  cache-warm, and erroring surfaces it loudly.
+  When the resolved `base` and `head` land on the **same tree**, the whole-set
+  diff is empty, so an invocation without `--package` errors before evaluating.
+  With `--package`, npb resolves the named attrs once per system, uses the
+  shared results for both sides, and builds and reports the selected targets.
 
 - _`--no-merge`_ — the older, cheaper shape: `merge-base(base, head) → head`,
   the fork point. Offline and instant (no merge to build), but blind to base

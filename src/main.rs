@@ -685,14 +685,10 @@ fn apply_merge(
     Ok((base_tip, merge))
 }
 
-/// Reject a review whose two sides resolve to the same git tree. The eval is
-/// tree-keyed (DESIGN §6), so identical trees mean an empty diff and a no-op
-/// build/report — reached only after a minute of cold eval. Equal trees is a
-/// mistake far more often than a deliberate cache-warm (a bare `npb` on a clean
-/// checkout, an unmoved `--pr`, a `--base`/`--head` typo), so bail loudly
-/// *before* evaluating rather than warm one base eval as a silent side effect.
-fn ensure_distinct_trees(base: &Rev, head: &Rev) -> Result<()> {
-    if base.tree == head.tree {
+/// A whole-tree review of identical trees has an empty diff. A package
+/// selection still has explicit targets to evaluate, build, and report.
+fn ensure_reviewable_trees(base: &Rev, head: &Rev, coverage: &Coverage) -> Result<()> {
+    if base.tree == head.tree && coverage.only().is_none() {
         bail!(
             "base and head are the same tree ({}) — nothing to review.\n\
              (A clean checkout, an unmoved --pr, or a --base/--head typo?)",
@@ -1129,22 +1125,26 @@ fn selected_changed_sets(
         }
     }
 
-    // Cache first, per side. A warm re-run finds everything here and asks the
-    // evaluator for nothing at all.
-    let sides: Vec<(&Rev, &String)> = systems
+    // Cache first, per tree and system. A same-tree review resolves one side
+    // and uses those results for both columns.
+    let revisions: &[&Rev] = if base.tree == head.tree {
+        &[base]
+    } else {
+        &[base, head]
+    };
+    let sides = systems
         .iter()
-        .flat_map(|sys| [(base, sys), (head, sys)])
-        .collect();
+        .flat_map(|sys| revisions.iter().map(move |&rev| (rev, sys)));
     let mut cached: Vec<HashMap<String, model::Resolved>> = Vec::new();
     let mut requests: Vec<(Rev, String, Vec<String>)> = Vec::new();
-    for (rev, sys) in &sides {
+    for (rev, sys) in sides {
         let hits = store.resolved_attrs(&rev.tree, &profile.qualify(sys), &wanted)?;
         let misses: Vec<String> = wanted
             .iter()
             .filter(|a| !hits.contains_key(*a))
             .cloned()
             .collect();
-        requests.push(((*rev).clone(), (*sys).clone(), misses));
+        requests.push((rev.clone(), sys.clone(), misses));
         cached.push(hits);
     }
 
@@ -1156,19 +1156,20 @@ fn selected_changed_sets(
         store.cache_resolutions(&rev.tree, &profile.qualify(sys), rows)?;
     }
 
-    // Pair the sides back up per system, in `systems` order (two sides each, in
-    // the order they were pushed above).
-    let resolved: Vec<HashMap<String, model::Resolved>> = (0..sides.len())
-        .map(|n| {
-            let mut m = cached[n].clone();
-            m.extend(fresh[n].iter().cloned());
-            m
+    // Pair the sides back up per system. With one tree, both sides use the
+    // same resolution map.
+    let resolved: Vec<_> = cached
+        .into_iter()
+        .zip(fresh)
+        .map(|(mut hits, rows)| {
+            hits.extend(rows);
+            hits
         })
         .collect();
 
     let mut out = HashMap::new();
-    for (i, sys) in systems.iter().enumerate() {
-        let (b, h) = (&resolved[2 * i], &resolved[2 * i + 1]);
+    for (sys, sides) in systems.iter().zip(resolved.chunks_exact(revisions.len())) {
+        let (b, h) = (&sides[0], sides.last().unwrap());
         let rows: Vec<evalfile::ChangedAttr> = wanted
             .iter()
             .map(|attr| {
@@ -1364,7 +1365,10 @@ fn run_phases(
                     .map(|d| (c.attr.clone(), d.clone()))
             };
             base_attrs.extend(wanted(&c.base_drv));
-            head_attrs.extend(wanted(&c.head_drv));
+            // The base request already covers all drvs on a shared tree.
+            if base.tree != head.tree {
+                head_attrs.extend(wanted(&c.head_drv));
+            }
         }
         for (rev, attrs) in [(base, base_attrs), (head, head_attrs)] {
             inst.push(eval::InstRequest {
@@ -1555,7 +1559,7 @@ fn run(cli: Cli) -> Result<()> {
                 )?,
             };
 
-            ensure_distinct_trees(&base, &head)?;
+            ensure_reviewable_trees(&base, &head, &coverage)?;
 
             let (per_system_changed, targets) = run_phases(
                 &repo, &base, &head, &systems, &profile, policy, tests, &coverage, &tree, handle,
@@ -1761,7 +1765,7 @@ mod tests {
     }
 
     #[test]
-    fn same_tree_is_rejected_but_a_real_change_is_not() {
+    fn same_tree_requires_explicit_packages() {
         // A repo with two commits that actually differ in content, so their
         // trees differ (empty commits would share the one empty tree).
         let repo = tempfile::tempdir().unwrap();
@@ -1779,15 +1783,18 @@ mod tests {
         // fast-forward merge ⇒ one tree. That's the wasted no-op we reject.
         let (base, head) = resolve_local(d, "master".into(), None, None, false, None).unwrap();
         assert_eq!(base.tree, head.tree);
-        let err = ensure_distinct_trees(&base, &head).unwrap_err().to_string();
+        let err = ensure_reviewable_trees(&base, &head, &Coverage::All)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("same tree"), "{err}");
         assert!(err.contains("nothing to review"), "{err}");
+        ensure_reviewable_trees(&base, &head, &Coverage::Only(vec!["x".into()])).unwrap();
 
         // An explicit base a commit back has a genuinely different tree, so the
         // review proceeds.
         let (base, head) = resolve_local(d, "HEAD~1".into(), None, None, false, None).unwrap();
         assert_ne!(base.tree, head.tree);
-        ensure_distinct_trees(&base, &head).unwrap();
+        ensure_reviewable_trees(&base, &head, &Coverage::All).unwrap();
     }
 
     /// Run git in `dir`, returning trimmed stdout; panics on failure.
