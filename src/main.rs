@@ -53,7 +53,7 @@ pub const NIX: &str = env!("NIX_BIN");
 pub const NIX_STORE: &str = env!("NIX_STORE_BIN");
 pub const NIX_INSTANTIATE: &str = env!("NIX_INSTANTIATE_BIN");
 pub const NIX_EVAL_JOBS: &str = env!("NIX_EVAL_JOBS_BIN");
-pub const NOM: &str = env!("NOM_BIN");
+pub const ROM: &str = env!("ROM_BIN");
 
 #[derive(Parser)]
 #[command(name = "npb", version, about = "Nixpkgs build outcome diff CLI")]
@@ -463,6 +463,11 @@ fn patch_source(
     anchor_display: &str,
 ) -> Result<Rev> {
     let anchor = resolve_commit(repo, anchor)?;
+    let display = dirty_display(anchor_display);
+    // Older reports could emit a blank heredoc for a head with no net diff.
+    if diff.trim().is_empty() {
+        return worktree_commit(repo, tree_of(repo, &anchor)?, &anchor, display);
+    }
     // A throwaway index seeded from the anchor, so `git apply --cached` matches
     // the patch's context against the anchor's blobs without touching anything.
     let dir = tempfile::tempdir().context("creating a temp dir for the --patch index")?;
@@ -477,7 +482,7 @@ fn patch_source(
     let tree = git_env(repo, &env, &["write-tree"])?;
     // The patched head is `anchor` plus a diff, shown with the same `*` marker
     // the report and the working-tree capture use.
-    worktree_commit(repo, tree, &anchor, dirty_display(anchor_display))
+    worktree_commit(repo, tree, &anchor, display)
 }
 
 /// A path as a UTF-8 `&str`, or an error (paths npb makes are always UTF-8).
@@ -606,6 +611,15 @@ fn resolve_compare_head(
     tree: &live::Tree,
 ) -> Result<Rev> {
     let display = dirty_display(&anchor.display);
+    // Older PR reports could compare a commit to itself. A full SHA can pass
+    // pin_compare even when the object is missing, so verify it locally before
+    // skipping the download.
+    if expr
+        .split_once("...")
+        .is_some_and(|(a, b)| a == b && resolve_commit(repo, a).is_ok())
+    {
+        return worktree_commit(repo, anchor.tree.clone(), &anchor.commit, display);
+    }
     if let Some(cached) = cache.patch_tree(&anchor.commit, expr)? {
         // Re-mint the synthetic head over the cached tree — succeeds iff its
         // objects are still in the repo (no network). If `git gc` reclaimed the
@@ -658,14 +672,10 @@ fn apply_merge(
     Ok((base_tip, merge))
 }
 
-/// Reject a review whose two sides resolve to the same git tree. The eval is
-/// tree-keyed (DESIGN §6), so identical trees mean an empty diff and a no-op
-/// build/report — reached only after a minute of cold eval. Equal trees is a
-/// mistake far more often than a deliberate cache-warm (a bare `npb` on a clean
-/// checkout, an unmoved `--pr`, a `--base`/`--head` typo), so bail loudly
-/// *before* evaluating rather than warm one base eval as a silent side effect.
-fn ensure_distinct_trees(base: &Rev, head: &Rev) -> Result<()> {
-    if base.tree == head.tree {
+/// A whole-tree review of identical trees has an empty diff. A package
+/// selection still has explicit targets to evaluate, build, and report.
+fn ensure_reviewable_trees(base: &Rev, head: &Rev, coverage: &Coverage) -> Result<()> {
+    if base.tree == head.tree && coverage.only().is_none() {
         bail!(
             "base and head are the same tree ({}) — nothing to review.\n\
              (A clean checkout, an unmoved --pr, or a --base/--head typo?)",
@@ -809,6 +819,13 @@ impl HeadRepro {
             Self::Compare { anchor, expr } => compare_head_display(anchor, expr),
             Self::Embed { anchor, .. } => format!("{anchor}\\*"),
         }
+    }
+
+    fn local_diff(anchor: String, diff: String) -> (String, Self) {
+        if diff.is_empty() {
+            return (anchor.clone(), Self::Commit(anchor));
+        }
+        (format!("{anchor}\\*"), Self::Embed { anchor, diff })
     }
 }
 
@@ -1113,22 +1130,26 @@ fn selected_changed_sets(
         }
     }
 
-    // Cache first, per side. A warm re-run finds everything here and asks the
-    // evaluator for nothing at all.
-    let sides: Vec<(&Rev, &String)> = systems
+    // Cache first, per tree and system. A same-tree review resolves one side
+    // and uses those results for both columns.
+    let revisions: &[&Rev] = if base.tree == head.tree {
+        &[base]
+    } else {
+        &[base, head]
+    };
+    let sides = systems
         .iter()
-        .flat_map(|sys| [(base, sys), (head, sys)])
-        .collect();
+        .flat_map(|sys| revisions.iter().map(move |&rev| (rev, sys)));
     let mut cached: Vec<HashMap<String, model::Resolved>> = Vec::new();
     let mut requests: Vec<(Rev, String, Vec<String>)> = Vec::new();
-    for (rev, sys) in &sides {
+    for (rev, sys) in sides {
         let hits = store.resolved_attrs(&rev.tree, &profile.qualify(sys), &wanted)?;
         let misses: Vec<String> = wanted
             .iter()
             .filter(|a| !hits.contains_key(*a))
             .cloned()
             .collect();
-        requests.push(((*rev).clone(), (*sys).clone(), misses));
+        requests.push((rev.clone(), sys.clone(), misses));
         cached.push(hits);
     }
 
@@ -1140,19 +1161,20 @@ fn selected_changed_sets(
         store.cache_resolutions(&rev.tree, &profile.qualify(sys), rows)?;
     }
 
-    // Pair the sides back up per system, in `systems` order (two sides each, in
-    // the order they were pushed above).
-    let resolved: Vec<HashMap<String, model::Resolved>> = (0..sides.len())
-        .map(|n| {
-            let mut m = cached[n].clone();
-            m.extend(fresh[n].iter().cloned());
-            m
+    // Pair the sides back up per system. With one tree, both sides use the
+    // same resolution map.
+    let resolved: Vec<_> = cached
+        .into_iter()
+        .zip(fresh)
+        .map(|(mut hits, rows)| {
+            hits.extend(rows);
+            hits
         })
         .collect();
 
     let mut out = HashMap::new();
-    for (i, sys) in systems.iter().enumerate() {
-        let (b, h) = (&resolved[2 * i], &resolved[2 * i + 1]);
+    for (sys, sides) in systems.iter().zip(resolved.chunks_exact(revisions.len())) {
+        let (b, h) = (&sides[0], sides.last().unwrap());
         let rows: Vec<evalfile::ChangedAttr> = wanted
             .iter()
             .map(|attr| {
@@ -1177,7 +1199,7 @@ fn selected_changed_sets(
 /// The pre-build phases — everything that runs behind the one live progress tree
 /// (DESIGN §6, §9): evaluate both sides, diff to the changed set, expand
 /// `tests`, instantiate the `.drv`s the build will touch, and probe the cache.
-/// The nom build and the report come after, outside the tree. Returns the
+/// The rom build and the report come after, outside the tree. Returns the
 /// per-system changed set (with test rows folded in) and the build targets.
 #[allow(clippy::too_many_arguments)]
 fn run_phases(
@@ -1348,7 +1370,10 @@ fn run_phases(
                     .map(|d| (c.attr.clone(), d.clone()))
             };
             base_attrs.extend(wanted(&c.base_drv));
-            head_attrs.extend(wanted(&c.head_drv));
+            // The base request already covers all drvs on a shared tree.
+            if base.tree != head.tree {
+                head_attrs.extend(wanted(&c.head_drv));
+            }
         }
         for (rev, attrs) in [(base, base_attrs), (head, head_attrs)] {
             inst.push(eval::InstRequest {
@@ -1398,13 +1423,16 @@ fn compare_head_display(anchor: &str, expr: &str) -> String {
 /// custom base. GitHub's compare diff carries text. Binary changes need a patch
 /// generated from the Git objects we already fetched.
 enum PrPatch {
+    Empty,
     Compare(String),
     Binary(String),
 }
 
 impl PrPatch {
     fn from_pr(repo: &std::path::Path, fork: &str, head: &str) -> Result<Self> {
-        if diff_has_binary(repo, fork, head)? {
+        if tree_of(repo, fork)? == tree_of(repo, head)? {
+            Ok(Self::Empty)
+        } else if diff_has_binary(repo, fork, head)? {
             Ok(Self::Binary(git_diff_binary(repo, fork, head)?))
         } else {
             Ok(Self::Compare(format!("{fork}...{head}")))
@@ -1420,6 +1448,7 @@ impl PrPatch {
         tree: &live::Tree,
     ) -> Result<Rev> {
         match self {
+            Self::Empty => patch_source(repo, &base.commit, "", &base.display),
             Self::Compare(expr) => resolve_compare_head(repo, cache, base, expr, literal, tree),
             Self::Binary(diff) => patch_source(repo, &base.commit, diff, &base.display),
         }
@@ -1427,6 +1456,7 @@ impl PrPatch {
 
     fn into_repro(self, anchor: String) -> HeadRepro {
         match self {
+            Self::Empty => HeadRepro::Commit(anchor),
             Self::Compare(expr) => HeadRepro::Compare { anchor, expr },
             Self::Binary(diff) => HeadRepro::Embed { anchor, diff },
         }
@@ -1447,9 +1477,26 @@ fn resolve_pr_on_base(
     let patched = patch
         .apply(repo, &base, cache, &format!("#{pr}"), tree)
         .with_context(|| format!("cannot apply PR #{pr} to {}", base.display))?;
-    let repro = patch.into_repro(base.commit.clone());
+    let repro = if patched.tree == base.tree {
+        HeadRepro::Commit(base.commit.clone())
+    } else {
+        patch.into_repro(base.commit.clone())
+    };
     let (base, head) = apply_merge(repo, base, patched, false)?;
     Ok((base, head, repro))
+}
+
+/// Reconstruct a PR from its fork point, which is reachable from the pinned
+/// base. If the PR has the fork's tree, the fork itself reproduces the merge.
+fn pr_head_repro(repo: &std::path::Path, base: &str, head: &str) -> Result<(String, HeadRepro)> {
+    let fork = git_merge_base(repo, base, head)
+        .context("computing the PR's fork point for the reproduction command")?;
+    let repro = PrPatch::from_pr(repo, &fork, head)?.into_repro(fork);
+    let display = match &repro {
+        HeadRepro::Commit(sha) => sha.clone(),
+        _ => head.to_string(),
+    };
+    Ok((display, repro))
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -1505,7 +1552,7 @@ fn run(cli: Cli) -> Result<()> {
     let systems = resolve_systems(cli.system);
 
     // The one persistent progress tree, spanning resolution → probe (the build
-    // itself is nom's display). Created BEFORE any network so its clock — and any
+    // itself is rom's display). Created BEFORE any network so its clock — and any
     // `fetch`/`download` node — animate live from the first frame: the network can
     // be arbitrarily slow, which is the whole reason to display it. Its number
     // columns start past the widest label the run can produce (DESIGN §6); the
@@ -1520,9 +1567,8 @@ fn run(cli: Cli) -> Result<()> {
 
     // Resolution and every pre-build phase run inside one `with_live`, so the tree
     // is up for the whole slow stretch (the PR / `--patch` fetch included). The
-    // closure yields the resolved pair plus the `--patch` bits the reproduction
-    // command needs downstream.
-    let (base, head, patch_repro_inputs, per_system_changed, targets) =
+    // closure yields the resolved pair and any patch-based reproduction.
+    let (base, head, patch_repro, per_system_changed, targets) =
         live::with_live(&tree, |handle| {
             // Resolve the --patch anchor first (a mutable ref read twice could
             // move between lookups): an explicit `--head`, else the default head
@@ -1579,7 +1625,35 @@ fn run(cli: Cli) -> Result<()> {
                 ),
             };
 
-            let (base, head, pr_patch_repro) = match cli.pr {
+            let local_patch_repro =
+                if let (Some(anchor), Some(patched)) = (&patch_anchor, &patch_head) {
+                    Some(if anchor.label == "worktree" {
+                        // Use the captured anchor's parent and the applied patch's
+                        // commit to fold both changes into a single diff.
+                        let hsha = resolve_commit(&repo, &format!("{}^", anchor.commit))?;
+                        let diff = git_diff_binary(&repo, &hsha, &patched.commit)?;
+                        HeadRepro::local_diff(hsha, diff)
+                    } else if patched.tree == anchor.tree {
+                        (
+                            anchor.commit.clone(),
+                            HeadRepro::Commit(anchor.commit.clone()),
+                        )
+                    } else if let Some(expr) = patch_compare {
+                        (
+                            compare_head_display(&anchor.commit, &expr),
+                            HeadRepro::Compare {
+                                anchor: anchor.commit.clone(),
+                                expr,
+                            },
+                        )
+                    } else {
+                        HeadRepro::local_diff(anchor.commit.clone(), patch_diff.unwrap_or_default())
+                    })
+                } else {
+                    None
+                };
+
+            let (base, head, patch_repro) = match cli.pr {
                 Some(pr) => {
                     let selected_base = pr_base
                         .map(|rev| {
@@ -1607,7 +1681,7 @@ fn run(cli: Cli) -> Result<()> {
                         let (base, head, repro) = resolve_pr_on_base(
                             &repo, base, pr, &target, &head_tip, &tree, &mut cache,
                         )?;
-                        (base, head, Some(repro))
+                        (base, head, Some((repro.head_display(), repro)))
                     } else {
                         let (base, head) = resolve_pr(&repo, pr, target, head_tip, cli.no_merge)?;
                         (base, head, None)
@@ -1622,32 +1696,25 @@ fn run(cli: Cli) -> Result<()> {
                         cli.no_merge,
                         patch_head,
                     )?;
-                    (base, head, None)
+                    (base, head, local_patch_repro)
                 }
             };
 
-            ensure_distinct_trees(&base, &head)?;
+            ensure_reviewable_trees(&base, &head, &coverage)?;
 
             let (per_system_changed, targets) = run_phases(
                 &repo, &base, &head, &systems, &profile, policy, tests, &coverage, &tree, handle,
             )?;
-            Ok((
-                base,
-                head,
-                (pr_patch_repro, patch_anchor, patch_compare, patch_diff),
-                per_system_changed,
-                targets,
-            ))
+            Ok((base, head, patch_repro, per_system_changed, targets))
         })?;
-    let (pr_patch_repro, patch_anchor, patch_compare, patch_diff) = patch_repro_inputs;
     // `with_live` already froze the tree as scrollback (interactive) or flushed
     // its append-only log (non-interactive); fence it off from what follows
-    // (nom's build, or the report) with the one separator.
+    // (rom's build, or the report) with the one separator.
     if !tree.is_empty() {
         live::separator();
     }
 
-    // nom's build runs after the tree freezes; a trailing separator fences its
+    // rom's build runs after the tree freezes; a trailing separator fences its
     // output off from the report — but only when the build actually produced
     // output. An all-cached changed set (targets present, nothing to build) is
     // silent, so fencing it would print two separators back-to-back.
@@ -1682,56 +1749,28 @@ fn run(cli: Cli) -> Result<()> {
         }
         per_system.push((sys.clone(), entries));
     }
-    let head_repro = if let Some(repro) = pr_patch_repro {
+    // The head's heading label, and how the reproduction command recovers it
+    // elsewhere (DESIGN §8). A head built by applying a diff on top of a commit
+    // (a working tree, or `--patch`) is shown as that anchor commit with a
+    // trailing `\*` — "this commit, plus a diff" — rather than a bare sha that
+    // would read as a plain review of it; a real commit (committed head, or a
+    // PR's tip) is shown as-is.
+    let (head_display, head_repro) = if let Some(repro) = patch_repro {
         repro
     } else if cli.pr.is_some() {
-        // Rebuild the PR head on its fork point so the repro can re-merge it.
-        let fork = git_merge_base(&repo, &base.commit, &head.label)
-            .context("computing the PR's fork point for the reproduction command")?;
-        PrPatch::from_pr(&repo, &fork, &head.label)?.into_repro(fork)
-    } else if let Some(anchor) = patch_anchor {
-        // Reproducing a --patch run. How depends on the anchor and the diff form:
-        if anchor.label == "worktree" {
-            // The anchor is the uncommitted working tree — a synthetic, unpushable
-            // commit we can't name with `--head`. Embed the whole diff from
-            // committed HEAD to the final head tree (worktree + patch), applied
-            // onto HEAD, exactly like a bare working-tree review. `patch_source`
-            // left `refs/npb/worktree` pointing at that final tree.
-            let hsha = resolve_commit(&repo, "HEAD")?;
-            let diff = git_diff_binary(&repo, &hsha, "refs/npb/worktree")?;
-            HeadRepro::Embed { anchor: hsha, diff }
-        } else if let Some(expr) = patch_compare {
-            // A compare `--patch A...B` onto a committed anchor: re-emit the
-            // sha-pinned compare npb downloaded (`pin_compare` resolved both
-            // endpoints once, locally). Immutable, so re-fetching returns the
-            // identical diff — no re-resolution, and no embed to bloat the report.
-            HeadRepro::Compare {
-                anchor: anchor.commit,
-                expr,
-            }
-        } else {
-            // A file `--patch <path>` onto a committed anchor: the diff is a local
-            // file that won't exist elsewhere, so it rides along in the report.
-            HeadRepro::Embed {
-                anchor: anchor.commit,
-                diff: patch_diff.unwrap_or_default(),
-            }
-        }
+        pr_head_repro(&repo, &base.commit, &head.label)?
     } else if head.label == "worktree" {
-        // A live uncommitted working tree: embed its captured diff, shown as
-        // HEAD with the `\*` diff marker.
-        let anchor = resolve_commit(&repo, "HEAD")?;
-        let diff = git_diff_binary(&repo, &anchor, "refs/npb/worktree")?;
-        HeadRepro::Embed { anchor, diff }
+        // The merge's second parent is the captured working-tree commit.
+        let worktree = if cli.no_merge {
+            head.commit.clone()
+        } else {
+            format!("{}^2", head.commit)
+        };
+        let anchor = resolve_commit(&repo, &format!("{worktree}^"))?;
+        let diff = git_diff_binary(&repo, &anchor, &worktree)?;
+        HeadRepro::local_diff(anchor, diff)
     } else {
-        HeadRepro::Commit(head.label.clone())
-    };
-    // Derive the same heading for a custom-base PR and its explicit --patch
-    // replay. Ordinary PR reviews use their existing PR head label.
-    let head_display = if cli.pr.is_some() && pr_base.is_none() {
-        head.label.clone()
-    } else {
-        head_repro.head_display()
+        (head.label.clone(), HeadRepro::Commit(head.label.clone()))
     };
     let command = repro_command(
         &base.commit,
@@ -1809,7 +1848,7 @@ mod tests {
     }
 
     #[test]
-    fn same_tree_is_rejected_but_a_real_change_is_not() {
+    fn same_tree_requires_explicit_packages() {
         // A repo with two commits that actually differ in content, so their
         // trees differ (empty commits would share the one empty tree).
         let repo = tempfile::tempdir().unwrap();
@@ -1827,15 +1866,18 @@ mod tests {
         // fast-forward merge ⇒ one tree. That's the wasted no-op we reject.
         let (base, head) = resolve_local(d, "master".into(), None, None, false, None).unwrap();
         assert_eq!(base.tree, head.tree);
-        let err = ensure_distinct_trees(&base, &head).unwrap_err().to_string();
+        let err = ensure_reviewable_trees(&base, &head, &Coverage::All)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("same tree"), "{err}");
         assert!(err.contains("nothing to review"), "{err}");
+        ensure_reviewable_trees(&base, &head, &Coverage::Only(vec!["x".into()])).unwrap();
 
         // An explicit base a commit back has a genuinely different tree, so the
         // review proceeds.
         let (base, head) = resolve_local(d, "HEAD~1".into(), None, None, false, None).unwrap();
         assert_ne!(base.tree, head.tree);
-        ensure_distinct_trees(&base, &head).unwrap();
+        ensure_reviewable_trees(&base, &head, &Coverage::All).unwrap();
     }
 
     /// Run git in `dir`, returning trimmed stdout; panics on failure.
@@ -1943,6 +1985,30 @@ mod tests {
         // error, never a silent fall back to a possibly-stale local snapshot.
         fetch_pr_revs(local.path(), "file:///does/not/exist", 1, false, false)
             .expect_err("--pr must re-fetch, so an unreachable upstream errors");
+    }
+
+    #[test]
+    fn pr_with_the_forks_tree_reproduces_from_the_fork() {
+        let (repo, commits) = pr_fixture();
+        let repo = repo.path();
+        let base = &commits["b"];
+        let tip = &commits["c"];
+        let fork = &commits["a"];
+
+        for (base, tip, expected) in [(base, tip, fork), (tip, tip, tip)] {
+            let (display, repro) = pr_head_repro(repo, base, tip).unwrap();
+            assert_eq!(&display, expected);
+            assert!(matches!(repro, HeadRepro::Commit(sha) if &sha == expected));
+        }
+
+        let selected = commit_source(repo, base.clone(), base.clone()).unwrap();
+        let tree = live::Tree::new(0, false);
+        let mut cache = store::Store::open(&repo.join("npb.sqlite")).unwrap();
+        let (_, head, repro) =
+            resolve_pr_on_base(repo, selected.clone(), 1, base, tip, &tree, &mut cache).unwrap();
+        assert_eq!(head.tree, selected.tree);
+        assert_eq!(&repro.head_display(), base);
+        assert!(matches!(repro, HeadRepro::Commit(sha) if &sha == base));
     }
 
     #[test]
@@ -2474,6 +2540,21 @@ mod tests {
         );
         assert_eq!(cmd.multiline_flags, ["--patch"]);
 
+        // A working-tree snapshot with no net diff replays from its anchor.
+        let (display, head) = HeadRepro::local_diff("h".into(), String::new());
+        assert_eq!(display, "h");
+        let cmd = repro_command(
+            "b",
+            &head,
+            false,
+            &strict,
+            false,
+            &Coverage::All,
+            &["sys".into()],
+        );
+        assert_eq!(cmd.text, "npb -s sys --base b --head h");
+        assert!(cmd.multiline_flags.is_empty());
+
         // A selection decides what the report covers, so it's echoed — one token
         // per attr, in the order they were named.
         let cmd = repro_command(
@@ -2645,6 +2726,12 @@ mod tests {
         assert_eq!(rebuilt.tree, wt.tree);
         assert_eq!(rebuilt.commit, wt.commit);
         assert_eq!(rebuilt.label, "worktree");
+
+        // Existing reports may contain a blank heredoc. Replaying it keeps
+        // the anchor's tree, while a malformed nonempty patch still errors.
+        let blank = patch_source(d, &head, "\n", "HEAD").unwrap();
+        assert_eq!(blank.tree, tree_of(d, &head).unwrap());
+        assert!(patch_source(d, &head, "not a patch\n", "HEAD").is_err());
     }
 
     #[test]
