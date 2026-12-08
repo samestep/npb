@@ -1,5 +1,9 @@
 # Changelog for `npb`
 
+## 1.3.1
+
+- Fix `nix-store --query` failure when a remote `.drv` is missing from the host ([`b43dc41`](https://github.com/samestep/npb/commit/b43dc413d997a847503499d3fe59b3da3fa7b042))
+
 ## 1.3.0
 
 - Allow `--base` to be used with `--pr` ([#11](https://github.com/samestep/npb/pull/11))
