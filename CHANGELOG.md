@@ -1,5 +1,12 @@
 # Changelog for `npb`
 
+## 1.3.0
+
+- Allow `--base` to be used with `--pr` ([#11](https://github.com/samestep/npb/pull/11))
+- Switch from nom to rom ([`d6dfa6f`](https://github.com/samestep/npb/commit/d6dfa6f627709e58902e1a2fdf08e2e3b61c1bfd))
+- Fix empty `--patch` heredocs ([`00f06f5`](https://github.com/samestep/npb/commit/00f06f559a243095c19d8d78bf799caccf0366d9))
+- Let `--package` be used with matching `--base` and `--head` ([`4b54656`](https://github.com/samestep/npb/commit/4b54656ab83dee5beffd6f6ee2a936463431add2))
+
 ## 1.2.2
 
 - Always show repro command when it's only one line ([#7](https://github.com/samestep/npb/pull/7))
