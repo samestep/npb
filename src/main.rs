@@ -62,13 +62,13 @@ struct Cli {
     #[arg(short = 'C', default_value = ".")]
     path: PathBuf,
     /// Revision before the change
-    #[arg(long, value_name = "REV", default_value = "master")]
-    base: String,
+    #[arg(long, value_name = "REV")]
+    base: Option<String>,
     /// Revision after the change [default: working tree]
     #[arg(long, value_name = "REV")]
     head: Option<String>,
-    /// Set --base and --head to a pull request
-    #[arg(long, value_name = "NUMBER", conflicts_with_all = ["base", "head", "patch"])]
+    /// Set --base's default and --head to a pull request
+    #[arg(long, value_name = "NUMBER", conflicts_with_all = ["head", "patch"])]
     pr: Option<u64>,
     /// Apply a diff on top of --head
     #[arg(long, value_name = "PATH|REV...REV")]
@@ -211,76 +211,37 @@ fn fetch_ref(repo: &std::path::Path, upstream: &str, ref_name: &str) -> Result<b
     );
 }
 
-/// Resolve the report's `(base, head)` for a PR review. GitHub publishes
-/// `refs/pull/N/head` (the PR tip) and, when the PR merges cleanly,
-/// `refs/pull/N/merge` — a test-merge commit whose first parent is the
-/// base-branch tip and whose second parent is the PR head. So `--pr` is just
-/// shorthand for a `(base, head)` pair — base = the base-branch tip
-/// (`merge^1`), head = the PR tip (`merge^2`) — onto which the shared
-/// merge/`--no-merge` rule (see [`apply_merge`]) then applies, exactly as for a
-/// local review. Unlike every other path, `--pr` *always* re-fetches the merge
-/// ref first — it's a moving pointer GitHub regenerates on a rebase or base
-/// move, so a repeat run must reflect the current PR, not a stale snapshot. An
-/// unchanged PR makes this a near-free "up to date" fetch, and the tree-keyed
-/// eval/build caches still hit (DESIGN §6), so only the pointer is refreshed.
-///
-/// The default (merge) shape mints npb's *own* merge of the base tip (`merge^1`)
-/// and PR head (`merge^2`); GitHub's test-merge tree is discarded rather than
-/// adopted, so a diff-based repro can re-merge to the identical tree — a
-/// soundness requirement (see the body and DESIGN §6). The delta is the head
-/// merged onto the current base, the same shape ofborg/Hydra evaluate.
-/// `--no-merge` diffs from the merge-base of
-/// `merge^1` and the PR head (the PR's fork point on its real base branch).
-/// GitHub keeps the `merge` ref only while a PR is open — even a conflicting
-/// open PR keeps a (stale) one — so a *missing* `merge` ref means the PR is
-/// already merged or closed, not that it conflicts. The merge shape then fails
-/// with a message pointing at `--no-merge`, and `--no-merge` falls back to the
-/// fork point with `master` (the only base we can name without the merge
-/// commit).
-fn resolve_pr(
+/// Fetch the PR snapshot and return its target tip and head. GitHub's test-merge
+/// parents supply both revisions. A review on an explicit base also checks the
+/// published head so the patch comes from the PR's current snapshot.
+fn fetch_pr_revs(
     repo: &std::path::Path,
     upstream: &str,
     pr: u64,
     no_merge: bool,
-) -> Result<(Rev, Rev)> {
+    custom_base: bool,
+) -> Result<(String, String)> {
     let head_ref = format!("refs/pull/{pr}/head");
     let merge_ref = format!("refs/pull/{pr}/merge");
-    let have_merge = fetch_ref(repo, upstream, &merge_ref)?;
 
-    if no_merge {
-        // Fork-point shape: merge-base(base-branch tip, PR head) → PR head. With
-        // the merge commit we know the real base-branch tip (`merge^1`) and the
-        // PR head (`merge^2`); without it (a merged or closed PR) we fall back
-        // to the PR head ref and `master`.
-        let (base_tip, head) = if have_merge {
-            (
-                resolve_commit(repo, &format!("{merge_ref}^1"))?,
-                resolve_commit(repo, &format!("{merge_ref}^2"))?,
-            )
-        } else {
-            if !fetch_ref(repo, upstream, &head_ref)? {
-                bail!("PR #{pr} not found on {upstream}");
-            }
-            (
-                resolve_commit(repo, "master")?,
-                resolve_commit(repo, &head_ref)?,
-            )
-        };
-        let mb = git_merge_base(repo, &base_tip, &head).context("computing the PR's fork point")?;
-        return Ok((
-            commit_source(repo, mb, format!("merge-base(#{pr} base, #{pr} head)"))?,
-            commit_source(repo, head, format!("#{pr} head"))?,
-        ));
-    }
-
-    if !have_merge {
-        // No test-merge commit. GitHub keeps refs/pull/N/merge only while a PR
-        // is open — even a conflicting open PR keeps a stale one — so a missing
-        // merge ref almost always means the PR is already merged or closed, not
-        // that it conflicts. Tell that apart from a PR that never existed by the
-        // always-published head ref.
-        let exists = fetch_ref(repo, upstream, &head_ref)?;
-        if exists {
+    let (target, head_tip) = if fetch_ref(repo, upstream, &merge_ref)? {
+        // Resolve the moving ref once so both parents come from the same merge.
+        let merge = resolve_commit(repo, &merge_ref)?;
+        (
+            resolve_commit(repo, &format!("{merge}^1"))?,
+            resolve_commit(repo, &format!("{merge}^2"))?,
+        )
+    } else {
+        if !fetch_ref(repo, upstream, &head_ref)? {
+            bail!("PR #{pr} not found on {upstream}");
+        }
+        if custom_base {
+            bail!(
+                "Cannot determine the target and fork point for --base because \
+                 PR #{pr} has no test-merge commit ({merge_ref})."
+            );
+        }
+        if !no_merge {
             bail!(
                 "PR #{pr} has no test-merge commit ({merge_ref}): GitHub keeps \
                  that ref only while a PR is open — even a conflicting open PR \
@@ -291,24 +252,36 @@ fn resolve_pr(
                  instead."
             );
         }
-        bail!("PR #{pr} not found on {upstream}");
+        // For the existing fork-point review, fall back to master.
+        (
+            resolve_commit(repo, "master")?,
+            resolve_commit(repo, &head_ref)?,
+        )
+    };
+
+    // An unmergeable or recently updated PR can have a stale test merge.
+    // Check that the test merge's second parent is still the PR head.
+    if custom_base
+        && (!fetch_ref(repo, upstream, &head_ref)? || resolve_commit(repo, &head_ref)? != head_tip)
+    {
+        bail!(
+            "PR #{pr}'s head and test-merge commit ({merge_ref}) disagree. \
+             Retry once GitHub has refreshed the test merge."
+        );
     }
-    // Merge shape: npb computes its *own* merge of the base tip and the PR head,
-    // rather than adopting GitHub's test-merge commit. GitHub's `merge` was
-    // computed by whatever git ran when the PR last changed — for an idle PR, an
-    // old git whose 3-way resolution can differ from a fresh re-merge (seen in
-    // the wild on nixpkgs#21303: two option defaults silently swapped). The
-    // reproduction command can only *re-merge* (a diff carries no ancestry), so
-    // reviewing GitHub's merge would make `npb --pr N` and its repro disagree.
-    // Running both sides through `merge_source` makes them identical by
-    // construction (DESIGN §6). We still fetched `merge` — but only to read the
-    // real base tip (`merge^1`) and PR head (`merge^2`); its tree we discard.
-    let base = resolve_commit(repo, &format!("{merge_ref}^1"))?;
-    let head_tip = resolve_commit(repo, &format!("{merge_ref}^2"))?;
-    let base_tip = commit_source(repo, base, format!("#{pr} base"))?;
+    Ok((target, head_tip))
+}
+
+fn resolve_pr(
+    repo: &std::path::Path,
+    pr: u64,
+    target: String,
+    head_tip: String,
+    no_merge: bool,
+) -> Result<(Rev, Rev)> {
+    let base_tip = commit_source(repo, target, format!("#{pr} base"))?;
     let head = commit_source(repo, head_tip, format!("#{pr} head"))?;
-    let merge = merge_source(repo, &base_tip, &head)?;
-    Ok((base_tip, merge))
+    apply_merge(repo, base_tip, head, no_merge)
 }
 
 /// `git -C repo ARGS` with extra environment set — the spawn behind the
@@ -826,6 +799,17 @@ enum HeadRepro {
     /// `--patch <file>` review — so the exact diff rides along in the report and
     /// reproduces byte-for-byte offline.
     Embed { anchor: String, diff: String },
+}
+
+impl HeadRepro {
+    /// Heading for the source that the reproduction command would resolve.
+    fn head_display(&self) -> String {
+        match self {
+            Self::Commit(sha) => sha.clone(),
+            Self::Compare { anchor, expr } => compare_head_display(anchor, expr),
+            Self::Embed { anchor, .. } => format!("{anchor}\\*"),
+        }
+    }
 }
 
 /// Quote `s` as one POSIX shell word. A word made only of characters no shell
@@ -1410,6 +1394,64 @@ fn compare_head_display(anchor: &str, expr: &str) -> String {
     }
 }
 
+/// The PR's fork-point patch, shared by ordinary PR reports and reviews on a
+/// custom base. GitHub's compare diff carries text. Binary changes need a patch
+/// generated from the Git objects we already fetched.
+enum PrPatch {
+    Compare(String),
+    Binary(String),
+}
+
+impl PrPatch {
+    fn from_pr(repo: &std::path::Path, fork: &str, head: &str) -> Result<Self> {
+        if diff_has_binary(repo, fork, head)? {
+            Ok(Self::Binary(git_diff_binary(repo, fork, head)?))
+        } else {
+            Ok(Self::Compare(format!("{fork}...{head}")))
+        }
+    }
+
+    fn apply(
+        &self,
+        repo: &std::path::Path,
+        base: &Rev,
+        cache: &mut store::Store,
+        literal: &str,
+        tree: &live::Tree,
+    ) -> Result<Rev> {
+        match self {
+            Self::Compare(expr) => resolve_compare_head(repo, cache, base, expr, literal, tree),
+            Self::Binary(diff) => patch_source(repo, &base.commit, diff, &base.display),
+        }
+    }
+
+    fn into_repro(self, anchor: String) -> HeadRepro {
+        match self {
+            Self::Compare(expr) => HeadRepro::Compare { anchor, expr },
+            Self::Binary(diff) => HeadRepro::Embed { anchor, diff },
+        }
+    }
+}
+
+fn resolve_pr_on_base(
+    repo: &std::path::Path,
+    base: Rev,
+    pr: u64,
+    target: &str,
+    head_tip: &str,
+    tree: &live::Tree,
+    cache: &mut store::Store,
+) -> Result<(Rev, Rev, HeadRepro)> {
+    let fork = git_merge_base(repo, target, head_tip).context("computing the PR's fork point")?;
+    let patch = PrPatch::from_pr(repo, &fork, head_tip)?;
+    let patched = patch
+        .apply(repo, &base, cache, &format!("#{pr}"), tree)
+        .with_context(|| format!("cannot apply PR #{pr} to {}", base.display))?;
+    let repro = patch.into_repro(base.commit.clone());
+    let (base, head) = apply_merge(repo, base, patched, false)?;
+    Ok((base, head, repro))
+}
+
 fn run(cli: Cli) -> Result<()> {
     // `--completions` writes a script to stdout and exits, ahead of everything
     // else: a shell sourcing it on every startup must not touch the cache (the
@@ -1420,6 +1462,11 @@ fn run(cli: Cli) -> Result<()> {
         let name = cmd.get_name().to_string();
         clap_complete::generate(shell, &mut cmd, name, &mut std::io::stdout());
         return Ok(());
+    }
+
+    let pr_base = cli.base.as_deref().filter(|_| cli.pr.is_some());
+    if pr_base.is_some() && cli.no_merge {
+        bail!("--no-merge cannot be combined with both --base and --pr");
     }
 
     // Reconcile the on-disk cache with this npb's eval-cache format version before
@@ -1475,7 +1522,7 @@ fn run(cli: Cli) -> Result<()> {
     // is up for the whole slow stretch (the PR / `--patch` fetch included). The
     // closure yields the resolved pair plus the `--patch` bits the reproduction
     // command needs downstream.
-    let (base, head, patch_anchor, patch_compare, patch_diff, per_system_changed, targets) =
+    let (base, head, patch_repro_inputs, per_system_changed, targets) =
         live::with_live(&tree, |handle| {
             // Resolve the --patch anchor first (a mutable ref read twice could
             // move between lookups): an explicit `--head`, else the default head
@@ -1532,27 +1579,51 @@ fn run(cli: Cli) -> Result<()> {
                 ),
             };
 
-            let (base, head) = match cli.pr {
+            let (base, head, pr_patch_repro) = match cli.pr {
                 Some(pr) => {
+                    let selected_base = pr_base
+                        .map(|rev| {
+                            commit_source(&repo, resolve_commit(&repo, rev)?, rev.to_string())
+                        })
+                        .transpose()?;
                     // The PR ref fetch is a network node — a moving pointer npb
                     // re-fetches every run (DESIGN §6).
                     let f = tree.node("fetch", 0);
-                    let m = tree.node(format!("refs/pull/{pr}/merge"), 1);
+                    let refs = if pr_base.is_some() {
+                        format!("PR #{pr} refs")
+                    } else {
+                        format!("refs/pull/{pr}/merge")
+                    };
+                    let m = tree.node(refs, 1);
                     f.set_running();
                     m.set_running();
-                    let pair = resolve_pr(&repo, UPSTREAM, pr, cli.no_merge);
+                    let revs =
+                        fetch_pr_revs(&repo, UPSTREAM, pr, cli.no_merge, selected_base.is_some());
                     m.set_done();
                     f.set_done();
-                    pair?
+                    let (target, head_tip) = revs?;
+                    if let Some(base) = selected_base {
+                        let mut cache = store::Store::open(&paths::db_path()?)?;
+                        let (base, head, repro) = resolve_pr_on_base(
+                            &repo, base, pr, &target, &head_tip, &tree, &mut cache,
+                        )?;
+                        (base, head, Some(repro))
+                    } else {
+                        let (base, head) = resolve_pr(&repo, pr, target, head_tip, cli.no_merge)?;
+                        (base, head, None)
+                    }
                 }
-                None => resolve_local(
-                    &repo,
-                    cli.base,
-                    cli.head.clone(),
-                    patch_anchor.as_ref().map(|r| r.display.clone()),
-                    cli.no_merge,
-                    patch_head,
-                )?,
+                None => {
+                    let (base, head) = resolve_local(
+                        &repo,
+                        cli.base.as_deref().unwrap_or("master").to_owned(),
+                        cli.head.clone(),
+                        patch_anchor.as_ref().map(|r| r.display.clone()),
+                        cli.no_merge,
+                        patch_head,
+                    )?;
+                    (base, head, None)
+                }
             };
 
             ensure_distinct_trees(&base, &head)?;
@@ -1563,13 +1634,12 @@ fn run(cli: Cli) -> Result<()> {
             Ok((
                 base,
                 head,
-                patch_anchor,
-                patch_compare,
-                patch_diff,
+                (pr_patch_repro, patch_anchor, patch_compare, patch_diff),
                 per_system_changed,
                 targets,
             ))
         })?;
+    let (pr_patch_repro, patch_anchor, patch_compare, patch_diff) = patch_repro_inputs;
     // `with_live` already froze the tree as scrollback (interactive) or flushed
     // its append-only log (non-interactive); fence it off from what follows
     // (nom's build, or the report) with the one separator.
@@ -1612,32 +1682,13 @@ fn run(cli: Cli) -> Result<()> {
         }
         per_system.push((sys.clone(), entries));
     }
-    // The head's heading label, and how the reproduction command recovers it
-    // elsewhere (DESIGN §8). A head built by applying a diff on top of a commit
-    // (a working tree, or `--patch`) is shown as that anchor commit with a
-    // trailing `\*` — "this commit, plus a diff" — rather than a bare sha that
-    // would read as a plain review of it; a real commit (committed head, or a
-    // PR's tip) is shown as-is.
-    let (head_display, head_repro) = if cli.pr.is_some() {
-        // A PR: rebuild the head from its fork-point diff. npb re-mints the merge
-        // from `--base merge^1` and the rebuilt head, so base drift is still
-        // shown. The default is a sha-pinned GitHub compare (compact, durable past
-        // the force-pushes PRs rebase through). But GitHub's text `.diff` can't
-        // carry a binary blob, so a PR that touches binary files falls back to an
-        // embedded `git diff --binary` — npb has the PR head locally (`merge^2`),
-        // so it computes a binary-capable diff that reproduces offline.
+    let head_repro = if let Some(repro) = pr_patch_repro {
+        repro
+    } else if cli.pr.is_some() {
+        // Rebuild the PR head on its fork point so the repro can re-merge it.
         let fork = git_merge_base(&repo, &base.commit, &head.label)
             .context("computing the PR's fork point for the reproduction command")?;
-        let repro = if diff_has_binary(&repo, &fork, &head.label)? {
-            let diff = git_diff_binary(&repo, &fork, &head.label)?;
-            HeadRepro::Embed { anchor: fork, diff }
-        } else {
-            HeadRepro::Compare {
-                expr: format!("{fork}...{}", head.label),
-                anchor: fork,
-            }
-        };
-        (head.label.clone(), repro)
+        PrPatch::from_pr(&repo, &fork, &head.label)?.into_repro(fork)
     } else if let Some(anchor) = patch_anchor {
         // Reproducing a --patch run. How depends on the anchor and the diff form:
         if anchor.label == "worktree" {
@@ -1648,42 +1699,39 @@ fn run(cli: Cli) -> Result<()> {
             // left `refs/npb/worktree` pointing at that final tree.
             let hsha = resolve_commit(&repo, "HEAD")?;
             let diff = git_diff_binary(&repo, &hsha, "refs/npb/worktree")?;
-            (
-                format!("{hsha}\\*"),
-                HeadRepro::Embed { anchor: hsha, diff },
-            )
+            HeadRepro::Embed { anchor: hsha, diff }
         } else if let Some(expr) = patch_compare {
             // A compare `--patch A...B` onto a committed anchor: re-emit the
             // sha-pinned compare npb downloaded (`pin_compare` resolved both
             // endpoints once, locally). Immutable, so re-fetching returns the
             // identical diff — no re-resolution, and no embed to bloat the report.
-            // Its heading label ([`compare_head_display`]) names the reviewed side.
-            (
-                compare_head_display(&anchor.commit, &expr),
-                HeadRepro::Compare {
-                    anchor: anchor.commit,
-                    expr,
-                },
-            )
+            HeadRepro::Compare {
+                anchor: anchor.commit,
+                expr,
+            }
         } else {
             // A file `--patch <path>` onto a committed anchor: the diff is a local
             // file that won't exist elsewhere, so it rides along in the report.
-            (
-                format!("{}\\*", anchor.commit),
-                HeadRepro::Embed {
-                    anchor: anchor.commit,
-                    diff: patch_diff.unwrap_or_default(),
-                },
-            )
+            HeadRepro::Embed {
+                anchor: anchor.commit,
+                diff: patch_diff.unwrap_or_default(),
+            }
         }
     } else if head.label == "worktree" {
         // A live uncommitted working tree: embed its captured diff, shown as
         // HEAD with the `\*` diff marker.
         let anchor = resolve_commit(&repo, "HEAD")?;
         let diff = git_diff_binary(&repo, &anchor, "refs/npb/worktree")?;
-        (format!("{anchor}\\*"), HeadRepro::Embed { anchor, diff })
+        HeadRepro::Embed { anchor, diff }
     } else {
-        (head.label.clone(), HeadRepro::Commit(head.label.clone()))
+        HeadRepro::Commit(head.label.clone())
+    };
+    // Derive the same heading for a custom-base PR and its explicit --patch
+    // replay. Ordinary PR reviews use their existing PR head label.
+    let head_display = if cli.pr.is_some() && pr_base.is_none() {
+        head.label.clone()
+    } else {
+        head_repro.head_display()
     };
     let command = repro_command(
         &base.commit,
@@ -1838,6 +1886,16 @@ mod tests {
         (up, shas)
     }
 
+    fn review_fixture_pr(
+        repo: &std::path::Path,
+        upstream: &str,
+        pr: u64,
+        no_merge: bool,
+    ) -> Result<(Rev, Rev)> {
+        let (target, head) = fetch_pr_revs(repo, upstream, pr, no_merge, false)?;
+        resolve_pr(repo, pr, target, head, no_merge)
+    }
+
     #[test]
     fn resolve_pr_mergeable_uses_merge_and_its_first_parent() {
         let (up, s) = pr_fixture();
@@ -1856,7 +1914,7 @@ mod tests {
         // merge of (B, PR tip C) — *not* GitHub's merge commit M — labelled with
         // the PR tip C. The merge is npb's synthetic (pinned under refs/npb/merge,
         // ≠ M), though for this clean fixture its tree equals M's.
-        let (base, head) = resolve_pr(local.path(), upstream, 1, false).unwrap();
+        let (base, head) = review_fixture_pr(local.path(), upstream, 1, false).unwrap();
         assert_eq!(base.commit, s["b"]);
         assert_eq!(head.label, s["c"]);
         assert_ne!(
@@ -1877,13 +1935,13 @@ mod tests {
         );
         // --no-merge shape: fork point on the PR's real base branch —
         // merge-base(merge^1 = B, PR tip = C) = A, and head = the PR tip C.
-        let (nb, nh) = resolve_pr(local.path(), upstream, 1, true).unwrap();
+        let (nb, nh) = review_fixture_pr(local.path(), upstream, 1, true).unwrap();
         assert_eq!(nb.commit, s["a"]);
         assert_eq!(nh.commit, s["c"]);
         // --pr re-fetches the merge ref every run — even a repeat, and even
         // though it's already cached — so an unreachable upstream is a hard
         // error, never a silent fall back to a possibly-stale local snapshot.
-        resolve_pr(local.path(), "file:///does/not/exist", 1, false)
+        fetch_pr_revs(local.path(), "file:///does/not/exist", 1, false, false)
             .expect_err("--pr must re-fetch, so an unreachable upstream errors");
     }
 
@@ -1900,15 +1958,170 @@ mod tests {
         let upstream = up.path().to_str().unwrap();
         // No merge ref (a merged/closed PR) → the merge shape can't apply; a
         // clear error → --no-merge.
-        let err = resolve_pr(local.path(), upstream, 2, false).unwrap_err();
+        let err = fetch_pr_revs(local.path(), upstream, 2, false, false).unwrap_err();
         let msg = format!("{err}");
         assert!(msg.contains("no test-merge commit"), "{msg}");
         assert!(msg.contains("--no-merge"), "{msg}");
         // --no-merge falls back to the fork point with master: head = PR head
         // (D), base = merge-base(master = B, D) = A.
-        let (base, head) = resolve_pr(local.path(), upstream, 2, true).unwrap();
+        let (base, head) = review_fixture_pr(local.path(), upstream, 2, true).unwrap();
         assert_eq!(head.commit, s["d"]);
         assert_eq!(base.commit, s["a"]);
+
+        // An explicit transplant needs the PR's actual target to find its fork.
+        let err = fetch_pr_revs(local.path(), upstream, 2, false, true).unwrap_err();
+        assert!(err.to_string().contains("target and fork point"), "{err}");
+    }
+
+    #[test]
+    fn explicit_pr_base_applies_and_reproduces_the_pr_patch() {
+        let up = tempfile::tempdir().unwrap();
+        let d = up.path();
+        g(d, &["init", "-b", "master"]);
+        g(d, &["config", "user.email", "t@t"]);
+        g(d, &["config", "user.name", "t"]);
+        std::fs::write(d.join("shared"), "original\n").unwrap();
+        g(d, &["add", "."]);
+        g(d, &["commit", "-m", "Cached base"]);
+        let cached_base = g(d, &["rev-parse", "HEAD"]);
+        g(d, &["checkout", "-b", "staging"]);
+        std::fs::write(d.join("staging-only"), "staging work\n").unwrap();
+        g(d, &["add", "."]);
+        g(d, &["commit", "-m", "PR fork point"]);
+        let fork = g(d, &["rev-parse", "HEAD"]);
+        g(d, &["checkout", "-b", "pr"]);
+        std::fs::write(d.join("shared"), "PR change\n").unwrap();
+        g(d, &["commit", "-am", "Text PR"]);
+        let text_head = g(d, &["rev-parse", "HEAD"]);
+        std::fs::write(d.join("pr-binary"), [0_u8, 1, 2, 3]).unwrap();
+        g(d, &["add", "."]);
+        g(d, &["commit", "-m", "PR head"]);
+        let pr_head = g(d, &["rev-parse", "HEAD"]);
+        g(d, &["checkout", "staging"]);
+        std::fs::write(d.join("target-only"), "merged into staging later\n").unwrap();
+        g(d, &["add", "."]);
+        g(d, &["commit", "-m", "PR target drift"]);
+        g(d, &["merge", "--no-ff", "-m", "GitHub test merge", "pr"]);
+        g(d, &["update-ref", "refs/pull/1/merge", "HEAD"]);
+        g(d, &["update-ref", "refs/pull/1/head", &pr_head]);
+
+        let local = tempfile::tempdir().unwrap();
+        g(d, &["clone", "-q", ".", local.path().to_str().unwrap()]);
+        let repo = local.path();
+        let upstream = d.to_str().unwrap();
+        let (target, head_tip) = fetch_pr_revs(repo, upstream, 1, false, true).unwrap();
+        let live_tree = live::Tree::new(0, false);
+        let mut cache = store::Store::open(&repo.join("npb.sqlite")).unwrap();
+        let base = commit_source(repo, cached_base.clone(), "origin/master".into()).unwrap();
+
+        // Seed the compare cache with the tree the pinned patch creates on B.
+        // This exercises the shared compare path without a real HTTP request.
+        let expr = format!("{fork}...{text_head}");
+        let text_diff = git_diff_binary(repo, &fork, &text_head).unwrap();
+        let text_patched = patch_source(repo, &base.commit, &text_diff, &base.display).unwrap();
+        cache
+            .put_patch_tree(&base.commit, &expr, &text_patched.tree)
+            .unwrap();
+        let (_, text_reviewed, repro) = resolve_pr_on_base(
+            repo,
+            base.clone(),
+            1,
+            &target,
+            &text_head,
+            &live_tree,
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(text_reviewed.tree, text_patched.tree);
+        assert_eq!(repro.head_display(), format!("{cached_base}\\*"));
+        let HeadRepro::Compare {
+            anchor,
+            expr: repro_expr,
+        } = repro
+        else {
+            panic!("text PR must use the pinned compare");
+        };
+        assert_eq!(anchor, cached_base);
+        assert_eq!(repro_expr, expr);
+
+        let (base, head, repro) =
+            resolve_pr_on_base(repo, base, 1, &target, &head_tip, &live_tree, &mut cache).unwrap();
+        assert_eq!(base.commit, cached_base);
+        assert_eq!(
+            g(repo, &["ls-tree", "--name-only", &head.commit]),
+            "pr-binary\nshared"
+        );
+        assert_eq!(
+            g(repo, &["show", &format!("{}:shared", head.commit)]),
+            "PR change"
+        );
+
+        assert_eq!(repro.head_display(), format!("{cached_base}\\*"));
+        let HeadRepro::Embed { anchor, diff } = repro else {
+            panic!("binary PR must embed its fork-point diff");
+        };
+        assert_eq!(anchor, base.commit);
+        assert_eq!(diff, git_diff_binary(repo, &fork, &pr_head).unwrap());
+        let patch = patch_source(repo, &anchor, &diff, &anchor).unwrap();
+        let (_, replayed) =
+            resolve_local(repo, base.commit, None, None, false, Some(patch)).unwrap();
+        assert_eq!(replayed.tree, head.tree);
+
+        // An ordinary merge can follow this rename. Applying the PR's patch
+        // uses its original path and fails, just like an explicit --patch.
+        g(d, &["checkout", "-b", "conflicting-base", &cached_base]);
+        g(d, &["mv", "shared", "renamed"]);
+        g(d, &["commit", "-m", "Rename on the selected base"]);
+        g(
+            repo,
+            &[
+                "fetch",
+                "origin",
+                "conflicting-base:refs/heads/conflicting-base",
+            ],
+        );
+        let rev = resolve_commit(repo, "conflicting-base").unwrap();
+        let base = commit_source(repo, rev, "conflicting-base".into()).unwrap();
+        let result = resolve_pr_on_base(repo, base, 1, &target, &pr_head, &live_tree, &mut cache);
+        let Err(err) = result else {
+            panic!("the patch must fail when its path has been renamed");
+        };
+        assert!(err.to_string().contains("cannot apply PR #1"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("applying the --patch diff"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn explicit_pr_base_rejects_a_stale_test_merge() {
+        let (up, shas) = pr_fixture();
+        let d = up.path();
+        g(d, &["update-ref", "refs/pull/1/head", &shas["d"]]);
+        let local = tempfile::tempdir().unwrap();
+        g(d, &["clone", "-q", ".", local.path().to_str().unwrap()]);
+        let err = fetch_pr_revs(local.path(), d.to_str().unwrap(), 1, false, true).unwrap_err();
+        assert!(
+            err.to_string().contains("head and test-merge commit"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn cli_accepts_an_explicit_pr_base_but_rejects_no_merge_with_it() {
+        let cli = Cli::try_parse_from(["npb", "--base", "master", "--pr", "1"]).unwrap();
+        assert_eq!(cli.base.as_deref(), Some("master"));
+        assert_eq!(cli.pr, Some(1));
+        let cli = Cli::try_parse_from(["npb", "--pr", "1"]).unwrap();
+        assert!(cli.base.is_none());
+        let cli =
+            Cli::try_parse_from(["npb", "--base", "master", "--pr", "1", "--no-merge"]).unwrap();
+        assert!(
+            run(cli)
+                .unwrap_err()
+                .to_string()
+                .contains("--no-merge cannot be combined")
+        );
     }
 
     /// The soundness fix (DESIGN §6): a `--pr` review and the reproduction command
@@ -1966,7 +2179,7 @@ mod tests {
             .status()
             .unwrap();
         let upstream = up.path().to_str().unwrap();
-        let (_, head) = resolve_pr(local.path(), upstream, 9, false).unwrap();
+        let (_, head) = review_fixture_pr(local.path(), upstream, 9, false).unwrap();
 
         // npb reviewed its OWN merge, not GitHub's evil one.
         assert_ne!(
@@ -2164,7 +2377,8 @@ mod tests {
             .arg(local.path())
             .status()
             .unwrap();
-        let err = resolve_pr(local.path(), up.path().to_str().unwrap(), 99, false).unwrap_err();
+        let err =
+            fetch_pr_revs(local.path(), up.path().to_str().unwrap(), 99, false, false).unwrap_err();
         assert!(format!("{err}").contains("not found"), "{err}");
     }
 
