@@ -54,6 +54,7 @@ pub struct Target {
 struct NixEvent {
     action: String,
     id: Option<u64>,
+    parent: Option<u64>,
     #[serde(rename = "type")]
     typ: Option<i64>,
     #[serde(default)]
@@ -63,18 +64,21 @@ struct NixEvent {
 /// The `actBuild` activity type in nix's internal-json log.
 const ACT_BUILD: i64 = 105;
 
+impl NixEvent {
+    fn store_build_start(&self) -> Option<(u64, &str)> {
+        // The coordinating Nix worker emits its builds with parent 0, including
+        // builds it dispatches remotely. It re-emits the remote builder's events
+        // under its actRealise. Those can use a builder-only .drv path, and
+        // their stop events can precede the copy back to the local store.
+        if self.typ != Some(ACT_BUILD) || self.parent != Some(0) {
+            return None;
+        }
+        Some((self.id?, self.fields.first()?.as_str()?))
+    }
+}
+
 /// The open `actBuild` activities of a batch, counted per drv, so a drv's build
-/// is reported finished only when its *last* one stops.
-///
-/// One drv can have two at once. A build sent to a remote builder opens the
-/// local hook goal's activity (`fields[1]` names the machine), and nix also
-/// re-creates every activity the remote daemon forwards — including the
-/// remote's own `actBuild` for the same drv, under a fresh id (nix 2.35
-/// `handleJSONLogMessage`). That forwarded one stops as soon as the remote
-/// build finishes, *before* `build-remote` copies the outputs back, so output
-/// validity at its stop is not the build's result. The local hook activity
-/// stops last — after the copy and the goal's own validity check — so it is
-/// the one whose stop counts.
+/// is reported finished only when its last activity on the local worker stops.
 #[derive(Default)]
 struct BuildActivities {
     drv_of: HashMap<u64, String>,
@@ -147,12 +151,10 @@ fn rom_path(nix: &str) -> OsString {
 /// outputs *before* emitting the stop event (both the local and build-hook
 /// goals have their outputs valid before destroying the `actBuild` Activity —
 /// nix 2.34 `derivation-building-goal.cc`), so the callback can attribute the
-/// outcome from output validity right away. A remote build also surfaces the
-/// remote daemon's own `actBuild`, which stops before the outputs are copied
-/// back, so a drv counts as stopped only when its last activity does
-/// ([`BuildActivities`]). (Nix keeps the build
-/// log itself under `/nix/var/log/nix/drvs`; `nix log <drv>` retrieves it, so
-/// npb doesn't duplicate it.)
+/// outcome from output validity right away. For a remote build, the local hook
+/// goal's activity is the one that stops after copying the outputs back.
+/// Nix keeps the build log under `/nix/var/log/nix/drvs`; `nix log <drv>`
+/// retrieves it.
 ///
 /// nix's exit status is deliberately *not* returned: npb records only outcomes
 /// it can ground in store validity — a drv's own stop event (here) or, for the
@@ -240,10 +242,8 @@ fn batch_build(drvs: &[&str], mut on_finish: impl FnMut(&str) -> Result<()>) -> 
                 continue;
             };
             match ev.action.as_str() {
-                "start" if ev.typ == Some(ACT_BUILD) => {
-                    if let (Some(id), Some(drv)) =
-                        (ev.id, ev.fields.first().and_then(|v| v.as_str()))
-                    {
+                "start" => {
+                    if let Some((id, drv)) = ev.store_build_start() {
                         let first = activities.start(id, drv);
                         if first && rom_in.is_none() {
                             eprintln!("{:<VERB_W$}  {drv}", "building");
@@ -1242,29 +1242,37 @@ mod tests {
         assert_eq!(acts.stop(99), None);
     }
 
-    /// A remote build, in the order nix 2.35 emits it (captured from an
-    /// `ssh-ng://` builder with a 200 MB output): the local hook goal's
-    /// `actBuild`, then the remote's forwarded one for the same drv. The
-    /// forwarded one stops first — before the outputs are copied back — and
-    /// must not finish the drv; only the hook activity's later stop does.
     #[test]
-    fn build_activities_remote_build_finishes_on_the_last_stop() {
-        let drv = "/nix/store/2g1gp0h5kyx76c4z4jfs4ix1631cx7d8-npb-race-probe-big.drv";
+    fn build_activities_finish_remote_builds_on_the_local_hook_stop() {
+        let drv = "/nix/store/bg4abbq7kcd768zai3f7xh47vr1cjpxz-npb-remote-event-source.drv";
+        let remote_drv = "/nix/store/32blh4kqbqxj9ys0s7lk5pz0ah5hy523-npb-remote-event-source.drv";
+        let hook_start: NixEvent = serde_json::from_value(serde_json::json!({
+            "action": "start",
+            "id": 2,
+            "type": 105,
+            "parent": 0,
+            "fields": [drv, "ssh-ng://builder", 1, 1],
+        }))
+        .unwrap();
         let mut acts = BuildActivities::default();
-        assert!(
-            acts.start(280031867699207, drv),
-            "the hook activity opens the drv"
-        );
-        assert!(
-            !acts.start(280031867699217, drv),
-            "the forwarded remote activity is not a second build"
-        );
-        assert_eq!(
-            acts.stop(280031867699217),
-            None,
-            "the remote's stop precedes the copy-back"
-        );
-        assert_eq!(acts.stop(280031867699207).as_deref(), Some(drv));
+        let (id, path) = hook_start.store_build_start().unwrap();
+        assert!(acts.start(id, path));
+
+        // The builder can report either the same path or its own derivation
+        // for a fixed-output build. Both activities are nested under actRealise.
+        for path in [drv, remote_drv] {
+            let remote_start: NixEvent = serde_json::from_value(serde_json::json!({
+                "action": "start",
+                "id": 3,
+                "type": 105,
+                "parent": 1,
+                "fields": [path, "", 1, 1],
+            }))
+            .unwrap();
+            assert_eq!(remote_start.store_build_start(), None);
+            assert_eq!(acts.stop(3), None);
+        }
+        assert_eq!(acts.stop(2).as_deref(), Some(drv));
     }
 
     /// Distinct drvs are counted independently, whatever the interleaving.
