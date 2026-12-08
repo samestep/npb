@@ -490,6 +490,11 @@ fn patch_source(
     anchor_display: &str,
 ) -> Result<Rev> {
     let anchor = resolve_commit(repo, anchor)?;
+    let display = dirty_display(anchor_display);
+    // Older reports could emit a blank heredoc for a head with no net diff.
+    if diff.trim().is_empty() {
+        return worktree_commit(repo, tree_of(repo, &anchor)?, &anchor, display);
+    }
     // A throwaway index seeded from the anchor, so `git apply --cached` matches
     // the patch's context against the anchor's blobs without touching anything.
     let dir = tempfile::tempdir().context("creating a temp dir for the --patch index")?;
@@ -504,7 +509,7 @@ fn patch_source(
     let tree = git_env(repo, &env, &["write-tree"])?;
     // The patched head is `anchor` plus a diff, shown with the same `*` marker
     // the report and the working-tree capture use.
-    worktree_commit(repo, tree, &anchor, dirty_display(anchor_display))
+    worktree_commit(repo, tree, &anchor, display)
 }
 
 /// A path as a UTF-8 `&str`, or an error (paths npb makes are always UTF-8).
@@ -633,6 +638,15 @@ fn resolve_compare_head(
     tree: &live::Tree,
 ) -> Result<Rev> {
     let display = dirty_display(&anchor.display);
+    // Older PR reports could compare a commit to itself. A full SHA can pass
+    // pin_compare even when the object is missing, so verify it locally before
+    // skipping the download.
+    if expr
+        .split_once("...")
+        .is_some_and(|(a, b)| a == b && resolve_commit(repo, a).is_ok())
+    {
+        return worktree_commit(repo, anchor.tree.clone(), &anchor.commit, display);
+    }
     if let Some(cached) = cache.patch_tree(&anchor.commit, expr)? {
         // Re-mint the synthetic head over the cached tree — succeeds iff its
         // objects are still in the repo (no network). If `git gc` reclaimed the
@@ -822,6 +836,15 @@ enum HeadRepro {
     /// `--patch <file>` review — so the exact diff rides along in the report and
     /// reproduces byte-for-byte offline.
     Embed { anchor: String, diff: String },
+}
+
+impl HeadRepro {
+    fn local_diff(anchor: String, diff: String) -> (String, Self) {
+        if diff.is_empty() {
+            return (anchor.clone(), Self::Commit(anchor));
+        }
+        (format!("{anchor}\\*"), Self::Embed { anchor, diff })
+    }
 }
 
 /// Quote `s` as one POSIX shell word. A word made only of characters no shell
@@ -1414,6 +1437,28 @@ fn compare_head_display(anchor: &str, expr: &str) -> String {
     }
 }
 
+/// Reconstruct a PR from its fork point, which is reachable from the pinned
+/// base. If the PR has the fork's tree, the fork itself reproduces the merge.
+fn pr_head_repro(repo: &std::path::Path, base: &str, head: &str) -> Result<(String, HeadRepro)> {
+    let fork = git_merge_base(repo, base, head)
+        .context("computing the PR's fork point for the reproduction command")?;
+    if tree_of(repo, &fork)? == tree_of(repo, head)? {
+        return Ok((fork.clone(), HeadRepro::Commit(fork)));
+    }
+    // GitHub's compare diff can carry text changes. Embed a local binary diff
+    // when the PR also changes binary files.
+    let repro = if diff_has_binary(repo, &fork, head)? {
+        let diff = git_diff_binary(repo, &fork, head)?;
+        HeadRepro::Embed { anchor: fork, diff }
+    } else {
+        HeadRepro::Compare {
+            expr: format!("{fork}...{head}"),
+            anchor: fork,
+        }
+    };
+    Ok((head.to_string(), repro))
+}
+
 fn run(cli: Cli) -> Result<()> {
     // `--completions` writes a script to stdout and exits, ahead of everything
     // else: a shell sourcing it on every startup must not touch the cache (the
@@ -1479,7 +1524,7 @@ fn run(cli: Cli) -> Result<()> {
     // is up for the whole slow stretch (the PR / `--patch` fetch included). The
     // closure yields the resolved pair plus the `--patch` bits the reproduction
     // command needs downstream.
-    let (base, head, patch_anchor, patch_compare, patch_diff, per_system_changed, targets) =
+    let (base, head, patch_repro, per_system_changed, targets) =
         live::with_live(&tree, |handle| {
             // Resolve the --patch anchor first (a mutable ref read twice could
             // move between lookups): an explicit `--head`, else the default head
@@ -1536,6 +1581,33 @@ fn run(cli: Cli) -> Result<()> {
                 ),
             };
 
+            let patch_repro = if let (Some(anchor), Some(patched)) = (&patch_anchor, &patch_head) {
+                Some(if anchor.label == "worktree" {
+                    // Use the captured anchor's parent and the applied patch's
+                    // commit to fold both changes into a single diff.
+                    let hsha = resolve_commit(&repo, &format!("{}^", anchor.commit))?;
+                    let diff = git_diff_binary(&repo, &hsha, &patched.commit)?;
+                    HeadRepro::local_diff(hsha, diff)
+                } else if patched.tree == anchor.tree {
+                    (
+                        anchor.commit.clone(),
+                        HeadRepro::Commit(anchor.commit.clone()),
+                    )
+                } else if let Some(expr) = patch_compare {
+                    (
+                        compare_head_display(&anchor.commit, &expr),
+                        HeadRepro::Compare {
+                            anchor: anchor.commit.clone(),
+                            expr,
+                        },
+                    )
+                } else {
+                    HeadRepro::local_diff(anchor.commit.clone(), patch_diff.unwrap_or_default())
+                })
+            } else {
+                None
+            };
+
             let (base, head) = match cli.pr {
                 Some(pr) => {
                     // The PR ref fetch is a network node — a moving pointer npb
@@ -1564,15 +1636,7 @@ fn run(cli: Cli) -> Result<()> {
             let (per_system_changed, targets) = run_phases(
                 &repo, &base, &head, &systems, &profile, policy, tests, &coverage, &tree, handle,
             )?;
-            Ok((
-                base,
-                head,
-                patch_anchor,
-                patch_compare,
-                patch_diff,
-                per_system_changed,
-                targets,
-            ))
+            Ok((base, head, patch_repro, per_system_changed, targets))
         })?;
     // `with_live` already froze the tree as scrollback (interactive) or flushed
     // its append-only log (non-interactive); fence it off from what follows
@@ -1623,69 +1687,19 @@ fn run(cli: Cli) -> Result<()> {
     // would read as a plain review of it; a real commit (committed head, or a
     // PR's tip) is shown as-is.
     let (head_display, head_repro) = if cli.pr.is_some() {
-        // A PR: rebuild the head from its fork-point diff. npb re-mints the merge
-        // from `--base merge^1` and the rebuilt head, so base drift is still
-        // shown. The default is a sha-pinned GitHub compare (compact, durable past
-        // the force-pushes PRs rebase through). But GitHub's text `.diff` can't
-        // carry a binary blob, so a PR that touches binary files falls back to an
-        // embedded `git diff --binary` — npb has the PR head locally (`merge^2`),
-        // so it computes a binary-capable diff that reproduces offline.
-        let fork = git_merge_base(&repo, &base.commit, &head.label)
-            .context("computing the PR's fork point for the reproduction command")?;
-        let repro = if diff_has_binary(&repo, &fork, &head.label)? {
-            let diff = git_diff_binary(&repo, &fork, &head.label)?;
-            HeadRepro::Embed { anchor: fork, diff }
-        } else {
-            HeadRepro::Compare {
-                expr: format!("{fork}...{}", head.label),
-                anchor: fork,
-            }
-        };
-        (head.label.clone(), repro)
-    } else if let Some(anchor) = patch_anchor {
-        // Reproducing a --patch run. How depends on the anchor and the diff form:
-        if anchor.label == "worktree" {
-            // The anchor is the uncommitted working tree — a synthetic, unpushable
-            // commit we can't name with `--head`. Embed the whole diff from
-            // committed HEAD to the final head tree (worktree + patch), applied
-            // onto HEAD, exactly like a bare working-tree review. `patch_source`
-            // left `refs/npb/worktree` pointing at that final tree.
-            let hsha = resolve_commit(&repo, "HEAD")?;
-            let diff = git_diff_binary(&repo, &hsha, "refs/npb/worktree")?;
-            (
-                format!("{hsha}\\*"),
-                HeadRepro::Embed { anchor: hsha, diff },
-            )
-        } else if let Some(expr) = patch_compare {
-            // A compare `--patch A...B` onto a committed anchor: re-emit the
-            // sha-pinned compare npb downloaded (`pin_compare` resolved both
-            // endpoints once, locally). Immutable, so re-fetching returns the
-            // identical diff — no re-resolution, and no embed to bloat the report.
-            // Its heading label ([`compare_head_display`]) names the reviewed side.
-            (
-                compare_head_display(&anchor.commit, &expr),
-                HeadRepro::Compare {
-                    anchor: anchor.commit,
-                    expr,
-                },
-            )
-        } else {
-            // A file `--patch <path>` onto a committed anchor: the diff is a local
-            // file that won't exist elsewhere, so it rides along in the report.
-            (
-                format!("{}\\*", anchor.commit),
-                HeadRepro::Embed {
-                    anchor: anchor.commit,
-                    diff: patch_diff.unwrap_or_default(),
-                },
-            )
-        }
+        pr_head_repro(&repo, &base.commit, &head.label)?
+    } else if let Some(repro) = patch_repro {
+        repro
     } else if head.label == "worktree" {
-        // A live uncommitted working tree: embed its captured diff, shown as
-        // HEAD with the `\*` diff marker.
-        let anchor = resolve_commit(&repo, "HEAD")?;
-        let diff = git_diff_binary(&repo, &anchor, "refs/npb/worktree")?;
-        (format!("{anchor}\\*"), HeadRepro::Embed { anchor, diff })
+        // The merge's second parent is the captured working-tree commit.
+        let worktree = if cli.no_merge {
+            head.commit.clone()
+        } else {
+            format!("{}^2", head.commit)
+        };
+        let anchor = resolve_commit(&repo, &format!("{worktree}^"))?;
+        let diff = git_diff_binary(&repo, &anchor, &worktree)?;
+        HeadRepro::local_diff(anchor, diff)
     } else {
         (head.label.clone(), HeadRepro::Commit(head.label.clone()))
     };
@@ -1892,6 +1906,21 @@ mod tests {
         // error, never a silent fall back to a possibly-stale local snapshot.
         resolve_pr(local.path(), "file:///does/not/exist", 1, false)
             .expect_err("--pr must re-fetch, so an unreachable upstream errors");
+    }
+
+    #[test]
+    fn pr_with_the_forks_tree_reproduces_from_the_fork() {
+        let (repo, commits) = pr_fixture();
+        let repo = repo.path();
+        let base = &commits["b"];
+        let tip = &commits["c"];
+        let fork = &commits["a"];
+
+        for (base, tip, expected) in [(base, tip, fork), (tip, tip, tip)] {
+            let (display, repro) = pr_head_repro(repo, base, tip).unwrap();
+            assert_eq!(&display, expected);
+            assert!(matches!(repro, HeadRepro::Commit(sha) if &sha == expected));
+        }
     }
 
     #[test]
@@ -2267,6 +2296,21 @@ mod tests {
         );
         assert_eq!(cmd.multiline_flags, ["--patch"]);
 
+        // A working-tree snapshot with no net diff replays from its anchor.
+        let (display, head) = HeadRepro::local_diff("h".into(), String::new());
+        assert_eq!(display, "h");
+        let cmd = repro_command(
+            "b",
+            &head,
+            false,
+            &strict,
+            false,
+            &Coverage::All,
+            &["sys".into()],
+        );
+        assert_eq!(cmd.text, "npb -s sys --base b --head h");
+        assert!(cmd.multiline_flags.is_empty());
+
         // A selection decides what the report covers, so it's echoed — one token
         // per attr, in the order they were named.
         let cmd = repro_command(
@@ -2438,6 +2482,12 @@ mod tests {
         assert_eq!(rebuilt.tree, wt.tree);
         assert_eq!(rebuilt.commit, wt.commit);
         assert_eq!(rebuilt.label, "worktree");
+
+        // Existing reports may contain a blank heredoc. Replaying it keeps
+        // the anchor's tree, while a malformed nonempty patch still errors.
+        let blank = patch_source(d, &head, "\n", "HEAD").unwrap();
+        assert_eq!(blank.tree, tree_of(d, &head).unwrap());
+        assert!(patch_source(d, &head, "not a patch\n", "HEAD").is_err());
     }
 
     #[test]

@@ -1412,6 +1412,12 @@ _head_'s tree is recovered on another machine:
     reads — no `-` special case). (For the working tree, fully-untracked files are
     excluded, the same `git stash create` limitation the live capture has — §6.)
 
+When a patch or working-tree snapshot has the same tree as its committed
+anchor, the report pins the anchor with `--head <sha>`. If a PR's tip has the
+same tree as its fork point, the report pins the fork point, which is reachable
+from the pinned base. Older reproduction commands containing a blank patch or
+a compare of a local commit with itself also apply an empty diff.
+
 **The compare download is cached, so a warm re-run is offline.** The scenario
 that matters: person A posts a `--pr` report; person B pastes its repro command
 (`… --head <fork> --patch <fork>...<head>`), runs it, then runs it _again_ — the
