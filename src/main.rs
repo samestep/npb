@@ -53,7 +53,7 @@ pub const NIX: &str = env!("NIX_BIN");
 pub const NIX_STORE: &str = env!("NIX_STORE_BIN");
 pub const NIX_INSTANTIATE: &str = env!("NIX_INSTANTIATE_BIN");
 pub const NIX_EVAL_JOBS: &str = env!("NIX_EVAL_JOBS_BIN");
-pub const NOM: &str = env!("NOM_BIN");
+pub const ROM: &str = env!("ROM_BIN");
 
 #[derive(Parser)]
 #[command(name = "npb", version, about = "Nixpkgs build outcome diff CLI")]
@@ -1217,7 +1217,7 @@ fn selected_changed_sets(
 /// The pre-build phases — everything that runs behind the one live progress tree
 /// (DESIGN §6, §9): evaluate both sides, diff to the changed set, expand
 /// `tests`, instantiate the `.drv`s the build will touch, and probe the cache.
-/// The nom build and the report come after, outside the tree. Returns the
+/// The rom build and the report come after, outside the tree. Returns the
 /// per-system changed set (with test rows folded in) and the build targets.
 #[allow(clippy::too_many_arguments)]
 fn run_phases(
@@ -1507,7 +1507,7 @@ fn run(cli: Cli) -> Result<()> {
     let systems = resolve_systems(cli.system);
 
     // The one persistent progress tree, spanning resolution → probe (the build
-    // itself is nom's display). Created BEFORE any network so its clock — and any
+    // itself is rom's display). Created BEFORE any network so its clock — and any
     // `fetch`/`download` node — animate live from the first frame: the network can
     // be arbitrarily slow, which is the whole reason to display it. Its number
     // columns start past the widest label the run can produce (DESIGN §6); the
@@ -1640,12 +1640,12 @@ fn run(cli: Cli) -> Result<()> {
         })?;
     // `with_live` already froze the tree as scrollback (interactive) or flushed
     // its append-only log (non-interactive); fence it off from what follows
-    // (nom's build, or the report) with the one separator.
+    // (rom's build, or the report) with the one separator.
     if !tree.is_empty() {
         live::separator();
     }
 
-    // nom's build runs after the tree freezes; a trailing separator fences its
+    // rom's build runs after the tree freezes; a trailing separator fences its
     // output off from the report — but only when the build actually produced
     // output. An all-cached changed set (targets present, nothing to build) is
     // silent, so fencing it would print two separators back-to-back.

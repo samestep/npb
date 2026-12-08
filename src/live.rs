@@ -304,11 +304,11 @@ pub fn human_elapsed(d: Duration) -> String {
 // (`enumerate`, `evaluate`, `tests`, `instantiate`, `probe`, and the
 // network `fetch`/`download`) are top-level nodes; under them a system level and the
 // per-side commit `display`s. State is one of three
-// nom colors — blue waiting, yellow running, green done — carried by the label;
+// state colors — blue waiting, yellow running, green done — carried by the label;
 // counts are plain, the `/ total` denominator dim, nothing bold. See the
 // rendering spec in `scratch/tree_demo.py`.
 
-// Dull ANSI, matching nom (`lib/NOM/Print.hs`) and the demo.
+// Dull ANSI, matching the demo.
 const BLUE: &str = "\x1b[34m";
 const YELLOW: &str = "\x1b[33m";
 const GREEN: &str = "\x1b[32m";
@@ -323,7 +323,7 @@ const INDENT: &str = "  ";
 /// means a count gaining a digit never shifts the column.
 const NUM_W: usize = 6;
 
-/// The three node states — the blue/yellow/green of nom.
+/// The three node states — blue waiting, yellow running, green done.
 const WAIT: u8 = 0;
 const RUN: u8 = 1;
 const DONE: u8 = 2;
@@ -871,13 +871,13 @@ pub fn plan_label_width(systems: &[String], pr: Option<u64>, compare: Option<&st
 /// The single source of truth for BOTH color and interactivity: color-off and
 /// plain (append-only, no cursor moves) are the same mode, so `NO_COLOR` behaves
 /// exactly like a pipe — there's no monochrome-redraw middle ground. (The build
-/// phase mirrors this: nom only when this is true, else a plain build log.)
+/// phase mirrors this: rom only when this is true, else a plain build log.)
 pub fn colors_enabled() -> bool {
     console::colors_enabled_stderr()
 }
 
 /// npb's one visual separator, on stderr, between each of its phases (the live
-/// tree, nom's build, the report): a blank line, a dim rule, a blank line — the
+/// tree, rom's build, the report): a blank line, a dim rule, a blank line — the
 /// spacing does the separating, the rule just marks it. Dimmed only on a
 /// terminal, so a redirected stderr gets plain hyphens.
 pub fn separator() {

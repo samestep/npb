@@ -1,8 +1,8 @@
 //! The observation-backed build driver (DESIGN.md §5): decide per target
 //! (build / skip-known-ok / skip-cached / skip-known-failure), then build the
-//! whole build set in ONE `nom build` invocation. Each drv's outcome is
-//! recorded the moment its build activity stops — so an interrupted (^C) batch
-//! keeps every fact observed so far — and drvs nix never attempted are
+//! whole build set in ONE `nix build` invocation, monitored by rom. Each drv's
+//! outcome is recorded the moment its build activity stops — so an interrupted
+//! (^C) batch keeps every fact observed so far — and drvs nix never attempted are
 //! attributed from a post-batch output-validity check that records only
 //! ground-truth outcomes (`Built`, or a `DepFailed` naming a verified culprit),
 //! never an inference gated on nix's ambiguous exit status.
@@ -110,12 +110,12 @@ impl BuildActivities {
 /// one at a time and can't compute a width from the batch.
 const VERB_W: usize = 8;
 
-/// `PATH` for the `nom` child: the directory of `nix` ahead of the inherited PATH
+/// `PATH` for the `rom` child: the directory of `nix` ahead of the inherited PATH
 /// (see the call site). Left untouched when `nix` isn't an absolute path — a
 /// packaging may set [`crate::NIX`] to a bare name and provide it on PATH
 /// instead, and a bare name's "parent" is the empty path, which as a PATH entry
 /// would mean the cwd (the nixpkgs clone under review).
-fn nom_path(nix: &str) -> OsString {
+fn rom_path(nix: &str) -> OsString {
     let inherited = std::env::var_os("PATH").unwrap_or_default();
     let Some(dir) = Path::new(nix).parent().filter(|d| d.is_absolute()) else {
         return inherited;
@@ -136,11 +136,10 @@ fn nom_path(nix: &str) -> OsString {
 /// together with its own parallelism — while acting as a middleman: nix emits
 /// `--log-format internal-json`, which we always parse for build (`type:105`)
 /// start/stop events, and — when colorizing (a TTY, `NO_COLOR` unset) — also
-/// forward to `nom --json` for the live tree. Off a TTY or under `NO_COLOR`
-/// (nom honors neither), nom is skipped and we render a plain append-only
-/// `building`/`built`/`failed` log ourselves from the same events — two columns,
-/// the event kind then the full `.drv` store path. `--keep-going` so every drv
-/// is attempted.
+/// forward to `rom` for the live tree. Off a TTY or under `NO_COLOR` we render
+/// a plain append-only `building`/`built`/`failed` log from the same events. The
+/// two columns hold the event kind then the full `.drv` store path.
+/// `--keep-going` so every drv is attempted.
 ///
 /// `on_finish(drv)` fires as *every* drv's build stops — the requested drvs
 /// and their transitive dependencies alike (the caller records a dependency
@@ -201,28 +200,26 @@ fn batch_build(drvs: &[&str], mut on_finish: impl FnMut(&str) -> Result<()>) -> 
             Ok(())
         })
     };
-    // nom renders the colored, redrawn build tree — but only when we'd colorize
-    // at all (it honors neither NO_COLOR (#129) nor a non-TTY). Otherwise we parse
-    // the same internal-json stream (unchanged — that's what records outcomes and
-    // keeps ^C-safety) and render a plain append-only log ourselves.
-    let mut nom = if live::colors_enabled() {
+    // rom renders the colored, redrawn build tree when we'd colorize. Otherwise
+    // we render a plain append-only log from the same internal-json stream.
+    // Parsing that stream records each outcome incrementally and keeps ^C-safety.
+    let mut rom = if live::colors_enabled() {
         Some(
-            Command::new(crate::NOM)
-                .arg("--json")
-                // nom runs `nix eval … builtins.currentSystem` to label the build
-                // platform and finds it on PATH — the one thing npb's tools need
-                // from the environment rather than an absolute path. Prefix ours,
-                // so the packaged binary doesn't make nom print `Command 'nix'
-                // not available from $PATH` on a machine without nix on PATH.
-                .env("PATH", nom_path(crate::NIX))
+            Command::new(crate::ROM)
+                // rom's default input mode reads Nix's `@nix`-prefixed records.
+                // Its --json mode expects bare JSON instead.
+                // rom also resolves outputs with `nix path-info` and looks up
+                // dynamic derivations through nix on PATH. Prefix our Nix so
+                // those queries use the same client as the build.
+                .env("PATH", rom_path(crate::NIX))
                 .stdin(Stdio::piped())
                 .spawn()
-                .context("spawning nom --json (nix-output-monitor)")?,
+                .context("spawning rom")?,
         )
     } else {
         None
     };
-    let mut nom_in = nom
+    let mut rom_in = rom
         .as_mut()
         .map(|n| n.stdin.take().expect("stdin is piped"));
 
@@ -232,9 +229,9 @@ fn batch_build(drvs: &[&str], mut on_finish: impl FnMut(&str) -> Result<()>) -> 
     let streamed = (|| -> Result<()> {
         for line in log.lines() {
             let line = line.context("reading nix build log")?;
-            if let Some(nom_in) = nom_in.as_mut() {
-                // Forward the raw internal-json line to nom, which renders the tree.
-                let _ = writeln!(nom_in, "{line}");
+            if let Some(rom_in) = rom_in.as_mut() {
+                // Forward the raw internal-json line to rom, which renders the tree.
+                let _ = writeln!(rom_in, "{line}");
             }
             let Some(rest) = line.strip_prefix("@nix ") else {
                 continue;
@@ -248,7 +245,7 @@ fn batch_build(drvs: &[&str], mut on_finish: impl FnMut(&str) -> Result<()>) -> 
                         (ev.id, ev.fields.first().and_then(|v| v.as_str()))
                     {
                         let first = activities.start(id, drv);
-                        if first && nom_in.is_none() {
+                        if first && rom_in.is_none() {
                             eprintln!("{:<VERB_W$}  {drv}", "building");
                         }
                     }
@@ -257,7 +254,7 @@ fn batch_build(drvs: &[&str], mut on_finish: impl FnMut(&str) -> Result<()>) -> 
                     if let Some(id) = ev.id
                         && let Some(drv) = activities.stop(id)
                     {
-                        if nom_in.is_none() {
+                        if rom_in.is_none() {
                             // Nix registers a success's outputs *before* this stop
                             // event, so output validity right now is the build's
                             // own result — the same signal `on_finish` records.
@@ -276,18 +273,18 @@ fn batch_build(drvs: &[&str], mut on_finish: impl FnMut(&str) -> Result<()>) -> 
         }
         Ok(())
     })();
-    drop(nom_in); // EOF -> nom (if any) finishes rendering and exits
+    drop(rom_in); // EOF -> rom (if any) finishes rendering and exits
     if streamed.is_err() {
         // An on_finish (store) error abandons the stream mid-batch; a Child is
         // not killed on drop, so without this nix keeps building into a closed
         // pipe until its next stderr write EPIPEs it — potentially minutes.
         let _ = nix.kill();
     }
-    // Reap nix (and nom) regardless. A build failing is normal (npb records the
+    // Reap nix (and rom) regardless. A build failing is normal (npb records the
     // per-drv outcome above), so the exit status is intentionally discarded.
     let _ = nix.wait().context("waiting for nix build")?;
-    if let Some(mut nom) = nom {
-        let _ = nom.wait();
+    if let Some(mut rom) = rom {
+        let _ = rom.wait();
     }
     // Join the stdin feeder. A BrokenPipe is expected when nix exited early or we
     // killed it above — it stopped reading, and the outcomes recorded from its
@@ -1064,7 +1061,7 @@ fn build_targets_at(db: &std::path::Path, targets: &[Target], policy: BuildPolic
         }
     }
 
-    // Pass 2: one nom build for the whole set, recording each drv's outcome the
+    // Pass 2: one nix build for the whole set, recording each drv's outcome the
     // moment its build activity stops — its outputs' validity at that instant is
     // the build's own result (see `batch_build`). Both requested targets and
     // their transitive dependencies fire the callback; a target records its
@@ -1073,7 +1070,7 @@ fn build_targets_at(db: &std::path::Path, targets: &[Target], policy: BuildPolic
     // is what makes ^C mid-batch safe: every fact observed so far is already
     // committed, so only in-flight and never-started builds cost anything on
     // the next run. (Nix keeps the build log itself; `nix log <drv>` gets it.)
-    // Whether we run the nom build below — i.e. whether this call produces any
+    // Whether we run the build below — i.e. whether this call produces any
     // stderr output. The caller uses it to fence the build off with a separator
     // only when there's actually a build to fence (an all-cached set is silent).
     let ran = !to_build.is_empty();
@@ -1203,11 +1200,11 @@ mod tests {
     use std::fs;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    /// The `nom` child must find npb's own `nix` first, whatever the caller's
+    /// The `rom` child must find npb's own `nix` first, whatever the caller's
     /// PATH holds — that's the whole point of the prefix.
     #[test]
-    fn nom_path_leads_with_our_nix_dir() {
-        let path = nom_path(crate::NIX);
+    fn rom_path_leads_with_our_nix_dir() {
+        let path = rom_path(crate::NIX);
         let mut entries = std::env::split_paths(&path);
         assert_eq!(
             entries.next().expect("a first entry"),
@@ -1228,10 +1225,10 @@ mod tests {
     /// paths mean one npb build per lix variant), must not get the empty "parent"
     /// of that name prefixed — as a PATH entry it means the cwd.
     #[test]
-    fn nom_path_leaves_a_relative_nix_alone() {
+    fn rom_path_leaves_a_relative_nix_alone() {
         let inherited = std::env::var_os("PATH").expect("cargo runs tests with a PATH");
-        assert_eq!(nom_path("nix"), inherited);
-        assert_eq!(nom_path("bin/nix"), inherited);
+        assert_eq!(rom_path("nix"), inherited);
+        assert_eq!(rom_path("bin/nix"), inherited);
     }
 
     /// A local build: one `actBuild`, whose stop finishes the drv.
@@ -1468,7 +1465,7 @@ mod tests {
     /// that makes ^C safe: the failure's observation is committed to SQLite
     /// while the batch is still building, not after it finishes.
     #[test]
-    #[ignore = "builds real derivations via nix; needs nix, nom, and ~10s"]
+    #[ignore = "builds real derivations via nix; needs nix, rom, and ~10s"]
     fn records_outcomes_while_batch_still_building() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1551,7 +1548,7 @@ mod tests {
     /// target, and its dependent is swept to `DepFailed` — the raw material pass
     /// 1b later propagates forward (DESIGN.md §5).
     #[test]
-    #[ignore = "builds real derivations via nix; needs nix, nom"]
+    #[ignore = "builds real derivations via nix; needs nix, rom"]
     fn dependency_failure_is_recorded() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1756,7 +1753,7 @@ mod tests {
     /// now valid in the store, so `stale_dep_blocks` reports it stale. The
     /// dependent then builds and its success outranks the stale block.
     #[test]
-    #[ignore = "builds real derivations via nix; needs nix, nom"]
+    #[ignore = "builds real derivations via nix; needs nix, rom"]
     fn stale_dependency_block_reattempts_dependent() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1827,7 +1824,7 @@ mod tests {
     /// `verify_failing` would "verify" it, and pass 1b would drop `top` from the
     /// very batch that builds `mid`, re-blocking it until the next run.
     #[test]
-    #[ignore = "builds real derivations via nix; needs nix, nom"]
+    #[ignore = "builds real derivations via nix; needs nix, rom"]
     fn stale_dependency_blocks_reopen_a_chain_in_one_run() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1894,7 +1891,7 @@ mod tests {
     /// Then `dep`'s output is deleted (a GC) and a fresh dependent `top2` must
     /// still build — nix rebuilds `dep` — rather than be skipped as `DepFailed`.
     #[test]
-    #[ignore = "builds and deletes real derivations via nix; needs nix, nom"]
+    #[ignore = "builds and deletes real derivations via nix; needs nix, rom"]
     fn healed_dependency_failure_does_not_reblock_after_gc() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1974,7 +1971,7 @@ mod tests {
     /// A dependency with a recorded failure that builds in the batch — here under
     /// `--retry` — gets its success recorded too, so it stops being a candidate.
     #[test]
-    #[ignore = "builds real derivations via nix; needs nix, nom"]
+    #[ignore = "builds real derivations via nix; needs nix, rom"]
     fn dependency_success_after_failure_is_recorded() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2019,7 +2016,7 @@ mod tests {
     /// name — left unrecorded (❔) and re-attempted, rebuilding the dependency,
     /// every run — instead of `DepFailed` (🚫).
     #[test]
-    #[ignore = "builds real derivations via nix; needs nix, nom"]
+    #[ignore = "builds real derivations via nix; needs nix, rom"]
     fn dependency_failing_again_after_a_success_blocks_its_dependent() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2070,7 +2067,7 @@ mod tests {
     /// outputs are invalid, so the store alone can't show the block is stale, but
     /// the log can. `top` is re-attempted, and nix rebuilds `dep` for it.
     #[test]
-    #[ignore = "builds real derivations via nix; needs nix, nom"]
+    #[ignore = "builds real derivations via nix; needs nix, rom"]
     fn dep_block_lifts_when_its_culprit_healed_even_after_gc() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2122,7 +2119,7 @@ mod tests {
     /// happen in it: a target blocked by a dependency that fails in the same
     /// `--retry` batch is attributed `DepFailed` (🚫), not left unrecorded (❔).
     #[test]
-    #[ignore = "builds real derivations via nix; needs nix, nom"]
+    #[ignore = "builds real derivations via nix; needs nix, rom"]
     fn retry_attributes_blocks_from_this_batchs_failures() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)

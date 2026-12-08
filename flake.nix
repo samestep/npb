@@ -55,7 +55,7 @@
             NIX_STORE_BIN = "${nix}/bin/nix-store";
             NIX_INSTANTIATE_BIN = "${nix}/bin/nix-instantiate";
             NIX_EVAL_JOBS_BIN = "${nix-eval-jobs}/bin/nix-eval-jobs";
-            NOM_BIN = "${pkgs.nix-output-monitor}/bin/nom"; # the build front-end
+            ROM_BIN = "${pkgs.rom}/bin/rom";
           };
           # crane's default source filter keeps only Cargo/`.rs` files, which
           # would drop `src/schema.sql` (embedded via `include_str!`) and break

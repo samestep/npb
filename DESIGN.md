@@ -276,9 +276,10 @@ known costs one query and no network — the whole build set is decided in
 milliseconds. (Builds stay strictly behind the eval phase: they are the memory
 heavyweights, and co-scheduling them with eval workers risks an OOM-killed
 build being recorded as a false `Failed` fact.)
-The actual build is a single batched `nix build` piped through
-`nom` for the live tree, from which we recover, per drv, its outcome (built /
-direct failure / dependency cascade).
+The actual build is a single batched `nix build`. npb parses its
+`internal-json` stream to recover each drv's outcome (built / direct failure /
+dependency cascade) and forwards the same stream to `rom` for the live tree.
+Rom consumes the `@nix`-prefixed records in its default input mode.
 
 **Surviving ^C.** Each outcome is recorded (and committed — every observation is
 its own SQLite autocommit) the moment that drv's build activity stops, not after
@@ -1217,7 +1218,7 @@ the per-side commit _display_ (`Rev::display`, §6: the friendly name of the tre
 actually evaluated — `master`, `HEAD`, `merge(a, b)`, `#431 merge` — never a
 resolved sha unless the user typed one) — and cached/no-op work never appears at
 all, so a fully-cached run shows nothing. Nodes only change: blue _waiting_ →
-yellow _running_ → green _done_ (nom's three colors, on the label; a plain middle
+yellow _running_ → green _done_ (state colors, on the label; a plain middle
 count where one applies, with a dim ` / total` or shard-`NN%` column alongside it
 while running — `enumerate` carries just a color, `evaluate` the `NN%` since its
 true drv total is unknowable), never disappearing. Each line is truncated to the terminal width (one line, one
@@ -1226,9 +1227,9 @@ outgrows the screen the last rows are kept (the running frontier and the phases
 ahead of it, since earlier phases finish first) and the folded head collapses to
 a dim `⋯ N more`, so the relative-cursor redraw never desyncs; the frozen reprint
 is plain scrollback and not windowed. When the tree finishes it freezes
-into scrollback, a dim separator fences it from what follows (nom's build display,
+into scrollback, a dim separator fences it from what follows (rom's build display,
 then the report — the same separator between each), and the build proceeds
-(§5, nom's own display, not this tree). Persistence stays path-specific (§4): the full eval assembles a flat
+(§5, rom's own display, not this tree). Persistence stays path-specific (§4): the full eval assembles a flat
 file, `tests` returns rows for the per-package SQLite cache. A fully-cached
 re-run touches no `nix-eval-jobs` at all. Caching matters here because evaluating a test's drv
 means evaluating its whole derivation graph, and a `nixosTest` in `passthru.tests`
@@ -1471,7 +1472,7 @@ The spine is implemented (✓).
    merge npb always mints locally — even under `--pr`, so a review and its repro
    compute the identical merge; §6), or the merge-base under `--no-merge` (§6).
 3. ✓ the drvpath-keyed observation store + `BuildPolicy` + a local build driver
-   that consults/appends it: one batched `nom` build, parallel cache probing,
+   that consults/appends it: one batched `nix build` monitored by rom, parallel cache probing,
    `DepFailed`/cascade detection.
 4. ✓ `Cache` facts (narinfo), recorded as observations.
 5. ✓ Markdown report classifying the changed set, building both sides first so
@@ -1572,7 +1573,7 @@ Recorded for context:
 ## 11. Progress display: color, interactivity, and the build monitor
 
 The pre-build progress tree (§6, `live::Tree`/`with_live`) and the build monitor
-(§5, `nom`) key off **one** predicate, resolved once through the `console` crate:
+(§5, `rom`) key off **one** predicate, resolved once through the `console` crate:
 `live::colors_enabled` (→ `console::colors_enabled_stderr`, honoring `NO_COLOR`,
 `CLICOLOR`, `CLICOLOR_FORCE`, and the TTY). It gates **both** color _and_
 interactivity — the two are deliberately fused: rather than a third
@@ -1594,14 +1595,17 @@ would be silent until a final dump. It reads like the final interactive frame
 minus color and animation, in completion order (the phases finish in order, so
 the sections don't interleave).
 
-The **build monitor** follows the same color axis: `nom` (which honors neither
-`NO_COLOR` — [#129] — nor a non-TTY) runs **only when colorizing**. Otherwise
-`batch_build` still parses nix's `internal-json` — that's what records each drv's
-outcome incrementally, the ^C-safety of §5, independent of nom — but renders a
-plain `building`/`built`/`failed` append log itself, matching the plain pre-build
-mode — two columns, the event kind then the full `.drv` store path.
+The **build monitor** follows the same color axis. When colorizing,
+`batch_build` feeds Nix's `@nix`-prefixed `internal-json` stream to `rom` in its
+default input mode. In plain mode, it renders a `building`/`built`/`failed`
+append log with two columns, the event kind then the full `.drv` store path.
+Both modes parse the same events to record each drv's outcome incrementally
+and preserve the ^C-safety of §5.
 
-[#129]: https://github.com/maralorn/nix-output-monitor/issues/129
+The flake uses `pkgs.rom` from its locked Nixpkgs. This includes the
+live-redraw fix for tmux and GNU Screen.
+Rom handles large build plans without the graph-ingestion slowdown tracked in
+[nix-output-monitor#303](https://github.com/maralorn/nix-output-monitor/issues/303).
 
 **Shell completions are generated by the binary, not maintained beside it.**
 `--completions <shell>` (`clap_complete`) prints a script for `bash`, `elvish`,
@@ -1617,7 +1621,7 @@ sandbox (no writable `HOME`, no `nix` on `PATH`) works.
 
 **The tools npb shells out to are absolute paths baked in at compile time**, not
 names resolved on `PATH`: `GIT_BIN`, `NIX_BIN`, `NIX_STORE_BIN`,
-`NIX_INSTANTIATE_BIN`, `NIX_EVAL_JOBS_BIN`, and `NOM_BIN` come from `flake.nix`
+`NIX_INSTANTIATE_BIN`, `NIX_EVAL_JOBS_BIN`, and `ROM_BIN` come from `flake.nix`
 (`binEnv`) into the consts at the top of `src/main.rs`, and every `Command::new`
 names one of those — npc's scheme, and the reason npb needs no wrapper script
 around its binary. Three things follow. A run uses the Nix it was *packaged*
@@ -1625,7 +1629,7 @@ against, so the ≥2.35 requirement §4's disk story rests on is a property of t
 build rather than a hope about the caller's `PATH` (a user's 2.34 `nix` in front
 can't quietly reintroduce the ~400 MB source copy). npb adds nothing to the
 user's environment: `nix shell github:samestep/npb` puts `npb` there and not a
-second `nix`, `git`, or `nom`. And the store paths in the binary's own strings
+second `nix`, `git`, or `rom`. And the store paths in the binary's own strings
 are what keeps the closure alive, so packaging is one `buildPackage` with no
 `wrapProgram` and nothing to keep in sync.
 
@@ -1634,17 +1638,14 @@ them on `PATH` with a wrapper — npb calls whatever string it was given, so thi
 works and is sometimes the better trade: `env!` resolves at compile time, so an
 absolute path means one whole npb build per variant of a tool (nixpkgs builds npb
 against C++ Nix and each `lixPackageSets` lix, where a wrapper would otherwise
-rebuild nothing). The only code that inspects the strings is `nom_path` below,
+rebuild nothing). The only code that inspects the strings is `rom_path` below,
 which leaves a non-absolute one alone.
 
-Two deliberate exceptions. `nom` is handed a `PATH` with npb's `nix` directory
-prefixed (`nom_path` in `src/build.rs`) because nom itself runs `nix eval …
-builtins.currentSystem` to label the build platform and looks *that* up on
-`PATH` — without it a packaged npb makes nom print `Command 'nix' not available
-from $PATH` over the build tree. nom is the only tool in the set that resolves
-another program by name at runtime; the rest reach their helpers through paths
-fixed at their own build time (nix's own closure, git's `GIT_EXEC_PATH` libexec,
-nix-eval-jobs re-execing itself for workers), which is why they need nothing from
-the environment at all. And macOS' `sysctl` (the memory probe in
-`src/eval.rs`, §6) stays a bare name: it's an OS tool no package provides, and
-the probe already falls back when it fails.
+Two deliberate exceptions. `rom` is handed a `PATH` with npb's `nix` directory
+prefixed (`rom_path` in `src/build.rs`) so its `nix path-info` output checks and
+dynamic-derivation lookups use the same Nix client as the build. The prefix
+also lets rom find Nix when the caller has none on `PATH`. Other tools reach
+their helpers through paths fixed at their own build time (nix's own closure,
+git's `GIT_EXEC_PATH` libexec, nix-eval-jobs re-execing itself for workers).
+And macOS' `sysctl` (the memory probe in `src/eval.rs`, §6) stays a bare name.
+It is an OS tool, and the probe already falls back when it fails.
